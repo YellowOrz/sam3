@@ -16,7 +16,7 @@ from sam3.model.act_ckpt_utils import clone_output_wrapper
 from sam3.model.box_ops import box_xywh_to_cxcywh, box_xyxy_to_xywh
 from sam3.model.data_misc import BatchedDatapoint, convert_my_tensors, FindStage
 from sam3.model.geometry_encoders import Prompt
-from sam3.model.io_utils import IMAGE_EXTS, load_resource_as_video_frames
+from sam3.model.io_utils import AsyncImageFrameLoader, IMAGE_EXTS, load_resource_as_video_frames
 from sam3.model.sam3_tracker_utils import fill_holes_in_mask_scores
 from sam3.model.sam3_video_base import MaskletConfirmationStatus, Sam3VideoBase
 from sam3.model.utils.misc import copy_data_to_device
@@ -119,13 +119,18 @@ class Sam3VideoInference(Sam3VideoBase):
             video_loader_type=video_loader_type,
             progress=getattr(self, "progress", True),
         )
-        return self._init_state_from_images(
-            images,
-            orig_height,
-            orig_width,
-            offload_state_to_cpu,
-            is_image_type(resource_path),
-        )
+        try:
+            return self._init_state_from_images(
+                images,
+                orig_height,
+                orig_width,
+                offload_state_to_cpu,
+                is_image_type(resource_path),
+            )
+        except BaseException:
+            if isinstance(images, AsyncImageFrameLoader):
+                images.close()
+            raise
 
     def _init_state_from_images(
         self, images, orig_height, orig_width, offload_state_to_cpu, is_image_only
@@ -177,6 +182,9 @@ class Sam3VideoInference(Sam3VideoBase):
         inference_state["tracker_inference_states"].clear()
         inference_state["tracker_metadata"].clear()
         inference_state["feature_cache"].clear()
+        shared = inference_state.get("shared_visual_features")
+        if shared is not None:
+            inference_state["feature_cache"]["shared_visual_features"] = shared
         inference_state["cached_frame_outputs"].clear()
         inference_state["action_history"].clear()  # for logging user actions
 
@@ -486,8 +494,10 @@ class Sam3VideoInference(Sam3VideoBase):
             yield frame_outputs
 
     @torch.inference_mode()
-    def add_text_prompts(self, inference_state, frame_idx, texts):
-        """Initialize independent text tasks over one shared set of video frames."""
+    def add_text_prompts(
+        self, inference_state, frame_idx, texts, geometry_prompts=None
+    ):
+        """Initialize independent tasks, optionally sharing only visual features."""
         if self.world_size != 1:
             raise ValueError("multi-text video batches require a single GPU")
         if hasattr(self.detector.backbone, "learned_prompt"):
@@ -507,6 +517,15 @@ class Sam3VideoInference(Sam3VideoBase):
             raise ValueError("text prompts must be unique")
         if not 0 <= frame_idx < inference_state["num_frames"]:
             raise ValueError("prompt frame must be inside the video")
+        if geometry_prompts is not None and (
+            not isinstance(geometry_prompts, list)
+            or len(geometry_prompts) != len(texts)
+            or any(
+                geometry is not None and not isinstance(geometry, dict)
+                for geometry in geometry_prompts
+            )
+        ):
+            raise ValueError("geometry prompts must align with text prompts")
         self.reset_state(inference_state)
         images = inference_state["input_batch"].img_batch
         states = [
@@ -519,11 +538,24 @@ class Sam3VideoInference(Sam3VideoBase):
             )
             for _ in texts
         ]
+        if geometry_prompts is not None:
+            shared = {}
+            outputs = []
+            for state, text, geometry in zip(
+                states, texts, geometry_prompts, strict=True
+            ):
+                state["shared_visual_features"] = shared
+                _, output = self.add_prompt(
+                    state, frame_idx, text_str=text, geometry_prompts=geometry or None
+                )
+                outputs.append(output)
+            inference_state["text_prompt_states"] = states
+            return frame_idx, outputs
+        inference_state["text_prompt_states"] = states
         for state, text in zip(states, texts):
             state["text_prompt"] = text
             state["input_batch"].find_text_batch[0] = text
         num_prompts = len(texts)
-        inference_state["text_prompt_states"] = states
         inference_state["text_batch_input"] = replace(
             inference_state["input_batch"],
             find_text_batch=[*texts, "visual"],
@@ -582,7 +614,7 @@ class Sam3VideoInference(Sam3VideoBase):
         states = inference_state.get("text_prompt_states")
         if not states:
             raise ValueError("initialize the session with add_text_prompts first")
-        run_detection = True
+        run_detection = "text_batch_input" in inference_state
         if hasattr(self, "parse_action_history_for_propagation"):
             modes = [
                 self.parse_action_history_for_propagation(state)[0] for state in states
@@ -592,7 +624,7 @@ class Sam3VideoInference(Sam3VideoBase):
                 "propagation_fetch",
             ):
                 raise ValueError("text batches require aligned, unedited text tasks")
-            run_detection = modes[0] == "propagation_full"
+            run_detection = run_detection and modes[0] == "propagation_full"
         order, _ = self._get_processing_order(
             states[0], start_frame_idx, max_frame_num_to_track, reverse
         )

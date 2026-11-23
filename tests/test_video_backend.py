@@ -396,3 +396,136 @@ def test_invalid_preview_flag_is_rejected_before_decoding(tmp_path, render_previ
             output_dirs=[tmp_path / "out"],
             render_preview=render_preview,
         )
+
+
+@pytest.mark.parametrize(
+    "count,free,location,group,fail",
+    [
+        (3, 2**30, "cuda", 3, False),
+        (3, 0, "cpu", 1, False),
+        (100, 2**30, "cpu", 1, False),
+        (3, 2**30, "cuda", 3, True),
+    ],
+)
+def test_optimized_backend_bounds_frame_placement_and_keeps_one_loader(
+    tmp_path, monkeypatch, count, free, location, group, fail
+):
+    from contextlib import nullcontext
+
+    import torch
+
+    class GroupPredictor(Predictor):
+        model = SimpleNamespace(image_size=1008)
+
+        def handle_request(self, request):
+            response = super().handle_request(request)
+            if request["type"] == "add_text_prompts":
+                assert len(request["geometry_prompts"]) == len(request["texts"])
+                response["outputs"] = [self.output() for _ in request["texts"]]
+                self.group_size = len(request["texts"])
+            return response
+
+        def handle_stream_request(self, request):
+            self.requests.append(request)
+            if fail:
+                raise RuntimeError("failed batched stream")
+            start = request["start_frame_index"]
+            indices = (
+                range(start, count)
+                if request["propagation_direction"] == "forward"
+                else range(start - 1, -1, -1)
+            )
+            for frame in indices:
+                outputs = self.output()
+                if request["type"] == "propagate_in_video_batch":
+                    outputs = [self.output() for _ in range(self.group_size)]
+                yield {"frame_index": frame, "outputs": outputs}
+
+    monkeypatch.setattr(torch, "autocast", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: False)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (free, 2**30))
+    monkeypatch.setattr(video_outputs, "probe_video", lambda _: video_outputs.VideoInfo(10, 8, count, 30))
+    monkeypatch.setattr(video_outputs, "extract_frames", lambda *a: count)
+    predictor = GroupPredictor()
+    done, written = [], []
+    monkeypatch.setattr(video_outputs, "write_interactive_outputs",
+        lambda state, **kwargs: written.append((state.prompt, len(state.cache), state.propagation)))
+    texts = ["left hand", "right hand", "cup", "table"]
+    def segment():
+        return backend.segment_video(
+            predictor, video=tmp_path / "rgb.mkv", prompts=texts,
+            output_dirs=[tmp_path / text for text in texts], start_frame_index=1,
+            geometry_prompts=[{1: {"boxes": [[0, 0, 1, 1]]}}, None, None, None],
+            optimize_video=True, render_preview=False,
+            progress=lambda current, total: done.append((current, total)),
+        )
+
+    if fail:
+        with pytest.raises(RuntimeError, match="failed batched stream"):
+            segment()
+        assert not written
+    else:
+        result = segment()
+        assert (result["frame_storage"], result["prompt_group_size"]) == (location, group)
+        assert written == [
+            (text, count, {"start_frame_index": 1, "direction": "both"}) for text in texts
+        ]
+        assert done[-1] == (4 * count, 4 * count)
+    starts = [r for r in predictor.requests if r["type"] == "start_session"]
+    assert len(starts) == 1 and starts[0]["offload_video_to_cpu"] is (location == "cpu")
+    assert predictor.requests[-1] == {
+        "type": "close_session", "session_id": "test", "cancel_frame_loading": True,
+    }
+
+
+def test_async_background_and_foreground_decode_a_frame_once(monkeypatch):
+    from collections import Counter
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    import torch
+    from sam3.model import io_utils
+
+    calls = Counter()
+    loading, ready, asking = Event(), Event(), Event()
+
+    def read(path, size):
+        calls[path] += 1
+        if path == "one":
+            loading.set()
+            assert ready.wait(3)
+        return torch.zeros(3, size, size), size, size
+
+    def request(loader):
+        asking.set()
+        return loader[1]
+
+    monkeypatch.setattr(io_utils, "_load_img_as_tensor", read)
+    mean = torch.zeros(3, 1, 1, dtype=torch.float16)
+    loader = io_utils.AsyncImageFrameLoader(["zero", "one"], 4, True, mean, torch.ones_like(mean), progress=False)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            assert loading.wait(3)
+            future = pool.submit(request, loader)
+            assert asking.wait(3) and not future.done()
+        finally:
+            ready.set()
+        assert future.result(timeout=3) is loader[1]
+    loader.close()
+    assert not loader.thread.is_alive()
+    assert calls == {"zero": 1, "one": 1}
+
+
+def test_session_closes_when_start_timing_callback_fails(tmp_path):
+    predictor = Predictor()
+
+    def phase(stage, *args):
+        if stage == "sam3":
+            raise RuntimeError("failed timing sink")
+
+    with pytest.raises(RuntimeError, match="failed timing sink"):
+        with backend._clip_session(predictor, tmp_path, phase, cancel_frame_loading=True):
+            pytest.fail("session must not proceed with a failed timing sink")
+    assert predictor.requests[-1] == {
+        "type": "close_session", "session_id": "test", "cancel_frame_loading": True,
+    }

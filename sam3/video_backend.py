@@ -4,7 +4,7 @@ The request/stream API is shared with Sam3VideoPredictor. No desktop UI,
 checkpoint interception, global progress patches, or business identities.
 """
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import math
 import tempfile
 import time
@@ -27,6 +27,7 @@ CAPABILITIES = frozenset(
         "propagation_start",
         "optional_preview",
         "phase_timings",
+        "automatic_video_reuse",
     }
 )
 
@@ -79,20 +80,45 @@ def create_mask_editor(predictor, state, *, frame_path):
     return LoadedMaskPredictor(state, lambda: predictor, frame_path=frame_path)
 
 
+@contextmanager
+def _clip_session(
+    predictor, frames, phase, *, offload_video_to_cpu=True, cancel_frame_loading=False
+):
+    sid = None
+    try:
+        with _phase(phase, "sam3"):
+            sid = predictor.handle_request(
+                {
+                    "type": "start_session",
+                    "resource_path": str(frames),
+                    "offload_video_to_cpu": offload_video_to_cpu,
+                    "offload_state_to_cpu": False,
+                }
+            )["session_id"]
+        yield sid
+    finally:
+        if sid is not None:
+            with _phase(phase, "cleanup"):
+                request = {"type": "close_session", "session_id": sid}
+                if cancel_frame_loading:
+                    request["cancel_frame_loading"] = True
+                predictor.handle_request(request)
+
+
 def _segment_clip(
-    predictor,
-    video,
-    info,
-    frames,
-    output,
-    prompt,
-    offset,
-    geometry,
-    progress,
-    *,
-    start_frame_index=0,
-    render_preview=True,
-    phase=lambda *_: None,
+    predictor, video, info, frames, output, prompt, offset, geometry, progress,
+    *, start_frame_index=0, render_preview=True, phase=lambda *_: None,
+):
+    _segment_group(
+        predictor, video, info, frames, [(prompt, output, geometry)], offset, progress,
+        start_frame_index=start_frame_index, render_preview=render_preview, phase=phase,
+    )
+
+
+def _segment_group(
+    predictor, video, info, frames, prompts, offset, progress,
+    *, start_frame_index, render_preview, phase, session_id=None,
+    prompt_done=lambda *_: None,
 ):
     from sam3.video_outputs import normalize_frame_outputs, write_interactive_outputs
 
@@ -101,74 +127,76 @@ def _segment_clip(
         or not 0 <= start_frame_index < info.frame_count
     ):
         raise ValueError("invalid propagation start frame")
-    sid = None
-    try:
+    batch = len(prompts) > 1
+    started = time.monotonic()
+    states = [
+        SimpleNamespace(
+            cache={},
+            probability_cache={},
+            tracking_probability_cache={},
+            frame_count=info.frame_count,
+            video_info=info,
+            video_path=video,
+            frame_dir=frames,
+            output_dir=output,
+            frame_offset=offset,
+            prompt=prompt,
+            version="sam3",
+            clip_overseg=False,
+            confirmed_points=[],
+            events=[],
+            initial_propagation_mode="both" if start_frame_index else "forward",
+            propagation={
+                "start_frame_index": start_frame_index,
+                "direction": "both" if start_frame_index else "forward",
+            },
+        )
+        for prompt, output, _ in prompts
+    ]
+
+    def cache(frame, outputs):
+        if type(frame) is not int or not 0 <= frame < info.frame_count:
+            raise ValueError("backend returned an invalid frame index")
+        for state, output in zip(states, outputs if batch else [outputs], strict=True):
+            masks, detection, tracking = normalize_frame_outputs(output)
+            if any(mask.shape != (info.height, info.width) for mask in masks.values()):
+                raise ValueError("backend masks must use original image coordinates")
+            state.cache[frame] = masks
+            state.probability_cache[frame] = detection
+            state.tracking_probability_cache[frame] = tracking
+        progress(len(states) * len(states[0].cache))
+
+    session = (
+        _clip_session(predictor, frames, phase)
+        if session_id is None
+        else nullcontext(session_id)
+    )
+    with session as sid:
         with _phase(phase, "sam3"):
-            sid = predictor.handle_request(
-                {
-                    "type": "start_session",
-                    "resource_path": str(frames),
-                    "offload_video_to_cpu": True,
-                    "offload_state_to_cpu": False,
-                }
-            )["session_id"]
-            state = SimpleNamespace(
-                cache={},
-                probability_cache={},
-                tracking_probability_cache={},
-                frame_count=info.frame_count,
-                video_info=info,
-                video_path=video,
-                frame_dir=frames,
-                output_dir=output,
-                frame_offset=offset,
-                prompt=prompt,
-                version="sam3",
-                clip_overseg=False,
-                confirmed_points=[],
-                events=[],
-                initial_propagation_mode="both" if start_frame_index else "forward",
-                propagation={
-                    "start_frame_index": start_frame_index,
-                    "direction": "both" if start_frame_index else "forward",
-                },
-            )
-
-            def cache(frame, outputs):
-                if type(frame) is not int or not 0 <= frame < info.frame_count:
-                    raise ValueError("backend returned an invalid frame index")
-                masks, detection, tracking = normalize_frame_outputs(outputs)
-                if any(mask.shape != (info.height, info.width) for mask in masks.values()):
-                    raise ValueError("backend masks must use original image coordinates")
-                (
-                    state.cache[frame],
-                    state.probability_cache[frame],
-                    state.tracking_probability_cache[frame],
-                ) = (
-                    masks,
-                    detection,
-                    tracking,
+            request = {"session_id": sid, "frame_index": start_frame_index}
+            if batch:
+                request.update(
+                    type="add_text_prompts",
+                    texts=[prompt for prompt, _, _ in prompts],
+                    geometry_prompts=[geometry for _, _, geometry in prompts],
                 )
-                progress(len(state.cache))
-
-            request = {
-                "type": "add_geometry_prompts" if geometry else "add_prompt",
-                "session_id": sid,
-                "frame_index": start_frame_index,
-                "text": prompt,
-            }
-            if geometry:
-                request["geometry_prompts"] = geometry
+            else:
+                prompt, _, geometry = prompts[0]
+                kind = "add_geometry_prompts" if geometry else "add_prompt"
+                request.update(type=kind, text=prompt)
+                if geometry:
+                    request["geometry_prompts"] = geometry
             initial = predictor.handle_request(request)
-            cache(start_frame_index, initial.get("outputs"))
+            cache(start_frame_index, initial["outputs"])
             # A forward pass at the last frame makes SAM3 treat the whole video as cached.
             directions = ["forward"] if start_frame_index < info.frame_count - 1 else []
             if start_frame_index > 0:
                 directions.append("backward")
+            kind = "propagate_in_video_batch" if batch else "propagate_in_video"
             for direction in directions:
                 for result in predictor.handle_stream_request(
                     {
-                        "type": "propagate_in_video",
+                        "type": kind,
                         "session_id": sid,
                         "start_frame_index": start_frame_index,
                         "max_frame_num_to_track": info.frame_count - 1,
@@ -176,14 +204,14 @@ def _segment_clip(
                     }
                 ):
                     cache(result["frame_index"], result["outputs"])
-            if len(state.cache) != info.frame_count:
+            if any(len(state.cache) != info.frame_count for state in states):
                 raise ValueError("backend returned an incomplete video")
-        with _phase(phase, "encoding"):
-            write_interactive_outputs(state, render_preview=render_preview)
-    finally:
-        if sid is not None:
-            with _phase(phase, "cleanup"):
-                predictor.handle_request({"type": "close_session", "session_id": sid})
+        for state in states:
+            with _phase(phase, "encoding"):
+                write_interactive_outputs(state, render_preview=render_preview)
+            prompt_done(
+                state.prompt, state.output_dir, info.frame_count, time.monotonic() - started
+            )
 
 
 def segment_video(
@@ -200,7 +228,10 @@ def segment_video(
     prompt_done=lambda *_: None,
     render_preview=True,
     phase=lambda *_: None,
+    optimize_video=False,
 ):
+    if type(optimize_video) is not bool:
+        raise ValueError("optimize_video must be a boolean")
     if type(render_preview) is not bool:
         raise ValueError("render_preview must be a boolean")
     import torch
@@ -260,6 +291,41 @@ def segment_video(
             )
             info = VideoInfo(original.width, original.height, count, original.fps)
             total = count * len(prompts)
+            if optimize_video and not chunk_frames:
+                frame_budget = 512 * 1024**2
+                frame_bytes = count * 3 * predictor.model.image_size**2 * 2
+                on_gpu = (
+                    frame_bytes <= frame_budget
+                    and torch.cuda.mem_get_info()[0] >= 2 * frame_bytes
+                )
+                # Bound concurrent trackers and the number of full-resolution masks.
+                mask_bytes = count * info.width * info.height
+                group_size = (
+                    min(len(prompts), 3, max(1, frame_budget // mask_bytes))
+                    if on_gpu
+                    else 1
+                )
+                pairs = list(zip(prompts, outputs, geometry_prompts, strict=True))
+                with _clip_session(
+                    predictor, frames, phase,
+                    offload_video_to_cpu=not on_gpu, cancel_frame_loading=True,
+                ) as sid:
+                    for first in range(0, len(pairs), group_size):
+                        _segment_group(
+                            predictor, video, info, frames,
+                            pairs[first : first + group_size],
+                            0, lambda done: progress(first * count + done, total),
+                            start_frame_index=start_frame_index,
+                            render_preview=render_preview, phase=phase,
+                            session_id=sid, prompt_done=prompt_done,
+                        )
+                return {
+                    "frames": count,
+                    "prompt_count": len(prompts),
+                    "start_frame_index": start_frame_index,
+                    "frame_storage": "cuda" if on_gpu else "cpu",
+                    "prompt_group_size": group_size,
+                }
             for query, (prompt, output, geometry) in enumerate(
                 zip(prompts, outputs, geometry_prompts)
             ):

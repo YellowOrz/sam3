@@ -8,7 +8,7 @@ import queue
 import re
 import time
 import types
-from threading import Condition, get_ident, Lock, Thread
+from threading import Condition, Event, get_ident, Lock, Thread
 from typing import Any, Optional, Union
 
 import numpy as np
@@ -271,13 +271,11 @@ def load_video_frames_from_image_folder(
         )
     ):
         images[n], video_height, video_width = _load_img_as_tensor(img_path, image_size)
-    if not offload_video_to_cpu:
-        images = images.cuda()
-        img_mean = img_mean.cuda()
-        img_std = img_std.cuda()
-    # normalize by mean and std
+    # Normalize on CPU so placement uses the same tensor values.
     images -= img_mean
     images /= img_std
+    if not offload_video_to_cpu:
+        images = images.cuda()
     return images, video_height, video_width
 
 
@@ -456,6 +454,11 @@ class AsyncImageFrameLoader:
         self.img_std = img_std
         # items in `self._images` will be loaded asynchronously
         self.images = [None] * len(img_paths)
+        self._frame_locks = [Lock() for _ in img_paths]
+        self._stopped = Event()
+        self._cuda_device = (
+            None if offload_video_to_cpu else torch.cuda.current_device()
+        )
         # catch and raise any exceptions in the async loading thread
         self.exception = None
         # video_height and video_width be filled when loading the first image
@@ -474,12 +477,18 @@ class AsyncImageFrameLoader:
                     desc=f"frame loading (image folder) [rank={RANK}]",
                     disable=not progress,
                 ):
-                    self.__getitem__(n)
+                    if self._stopped.is_set():
+                        break
+                    self[n]
             except Exception as e:
                 self.exception = e
 
         self.thread = Thread(target=_load_frames, daemon=True)
         self.thread.start()
+
+    def close(self):
+        self._stopped.set()
+        self.thread.join()
 
     def __getitem__(self, index):
         if self.exception is not None:
@@ -489,20 +498,18 @@ class AsyncImageFrameLoader:
         if img is not None:
             return img
 
-        img, video_height, video_width = _load_img_as_tensor(
-            self.img_paths[index], self.image_size
-        )
-        self.video_height = video_height
-        self.video_width = video_width
-        # float16 precision should be sufficient for image tensor storage
-        img = img.to(dtype=torch.float16)
-        # normalize by mean and std
-        img -= self.img_mean
-        img /= self.img_std
-        if not self.offload_video_to_cpu:
-            img = img.cuda()
-        self.images[index] = img
-        return img
+        with self._frame_locks[index]:
+            if self.images[index] is None:
+                img, self.video_height, self.video_width = _load_img_as_tensor(
+                    self.img_paths[index], self.image_size
+                )
+                img = img.to(dtype=torch.float16)
+                img -= self.img_mean
+                img /= self.img_std
+                if self._cuda_device is not None:
+                    img = img.cuda(self._cuda_device)
+                self.images[index] = img
+            return self.images[index]
 
     def __len__(self) -> int:
         return len(self.images)

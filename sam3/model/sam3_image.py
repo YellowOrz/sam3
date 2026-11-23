@@ -141,17 +141,23 @@ class Sam3Image(torch.nn.Module):
             unique_ids, _ = torch.unique(img_ids, return_inverse=True)
         else:
             unique_ids, _ = img_ids, slice(None)
-        # Compute the image features on those unique image ids
-        # note: we allow using a list (or other indexable types) of tensors as img_batch
-        # (e.g. for async frame loading in demo). In this case we index img_batch.tensors directly
-        if isinstance(img_batch, torch.Tensor):
-            image = gather_frames(img_batch, unique_ids)
-        elif unique_ids.numel() == 1:
-            image = img_batch[unique_ids.item()].unsqueeze(0)
-        else:
-            image = torch.stack([img_batch[i] for i in unique_ids.tolist()])
-        # `img_batch` might be fp16 and offloaded to CPU
-        image = image.to(dtype=torch.float32, device=self.device)
+        shared = backbone_out.get("shared_visual_features")
+        frame = backbone_out["visual_frame_index"] if shared is not None else None
+        visual = shared.pop(frame, None) if shared is not None else None
+        if visual is None:
+            if isinstance(img_batch, torch.Tensor):
+                image = gather_frames(img_batch, unique_ids)
+            elif unique_ids.numel() == 1:
+                image = img_batch[unique_ids.item()].unsqueeze(0)
+            else:
+                image = torch.stack([img_batch[i] for i in unique_ids.tolist()])
+            image = image.to(dtype=torch.float32, device=self.device)
+            visual = self.backbone.forward_image(image)
+        if shared is not None:
+            shared[frame] = visual
+            # The single-device detector uses the current frame and one lookahead.
+            if len(shared) > 2:
+                shared.pop(next(iter(shared)))
         # Next time we call this function, we want to remember which indices we computed
         id_mapping = torch.full(
             (len(img_batch),), -1, dtype=torch.long, device=self.device
@@ -159,7 +165,7 @@ class Sam3Image(torch.nn.Module):
         id_mapping[unique_ids] = torch.arange(len(unique_ids), device=self.device)
         backbone_out = {
             **backbone_out,
-            **self.backbone.forward_image(image),
+            **visual,
             "id_mapping": id_mapping,
         }
         assert "backbone_fpn" in backbone_out
@@ -839,6 +845,8 @@ class Sam3ImageOnVideoMultiGPU(Sam3Image):
         """Compute detection outputs on a chunk of frames and store their results in multigpu_buffer."""
         # each GPU computes detections on one frame in the chunk (in a round-robin manner)
         frame_idx_local_gpu = min(frame_idx_begin + self.rank, frame_idx_end - 1)
+        if "shared_visual_features" in backbone_out:
+            backbone_out = {**backbone_out, "visual_frame_index": frame_idx_local_gpu}
         if per_frame_geometric_prompts is not None:
             geometric_prompt = per_frame_geometric_prompts[frame_idx_local_gpu]
         # `forward_grounding` (from base class `Sam3ImageOnVideo`) runs the detector on a single frame

@@ -681,12 +681,15 @@ class Sam3VideoBase(nn.Module):
         max_frame_num_to_track = tracking_bounds.get("max_frame_num_to_track")
         start_frame_idx = tracking_bounds.get("propagate_in_video_start_frame_idx")
 
+        backbone_inputs = {
+            "img_batch_all_stages": input_batch.img_batch, **text_outputs
+        }
+        shared = feature_cache.get("shared_visual_features")
+        if shared is not None:
+            backbone_inputs["shared_visual_features"] = shared
         # pyre-fixme[29]: `Union[Module, Tensor]` is not a function.
         sam3_image_out, _ = self.detector.forward_video_grounding_multigpu(
-            backbone_out={
-                "img_batch_all_stages": input_batch.img_batch,
-                **text_outputs,
-            },
+            backbone_out=backbone_inputs,
             find_inputs=input_batch.find_inputs,
             geometric_prompt=geometric_prompt,
             per_frame_geometric_prompts=feature_cache.get(

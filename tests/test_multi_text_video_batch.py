@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import torch
 
-from sam3.model.sam3_image import Sam3Image
+from sam3.model.sam3_image import Sam3Image, Sam3ImageOnVideoMultiGPU
 from sam3.model.sam3_video_inference import (
     Sam3VideoInference,
     Sam3VideoInferenceWithInstanceInteractivity,
@@ -652,3 +652,89 @@ def test_interactive_model_batch_matches_independent_short_bidirectional_runs(
         == frame_count - start
     )
     assert len(batch.detector.image_batches) == calls
+
+
+class PrefetchingDetector(FakeDetector):
+    world_size = 1
+    rank = 0
+    gather_backbone_out = True
+    forward_video_grounding_multigpu = Sam3ImageOnVideoMultiGPU.forward_video_grounding_multigpu
+    _build_multigpu_buffer_next_chunk = Sam3ImageOnVideoMultiGPU._build_multigpu_buffer_next_chunk
+    _gather_tensor = Sam3ImageOnVideoMultiGPU._gather_tensor
+
+    def __init__(self):
+        super().__init__()
+        self.requests = defaultdict(list)
+
+    def forward_grounding(self, backbone_out, find_input, find_target, geometric_prompt):
+        outputs, *_ = self._get_img_feats(backbone_out, find_input.img_ids)
+        text = backbone_out["texts"][find_input.text_ids.item()]
+        box = geometric_prompt.box_embeddings.flatten().tolist()
+        self.requests[text].append((find_input.img_ids.item(), box))
+        return {
+            "prev_encoder_out": {"backbone_out": outputs},
+            "pred_logits": torch.full((1, 1, 1), 8.0),
+            "pred_boxes": torch.zeros(1, 1, 4),
+            "pred_boxes_xyxy": torch.zeros(1, 1, 4),
+            "pred_masks": torch.full((1, 1, 2, 2), bool(box)),
+        }
+
+
+@pytest.mark.parametrize("frame_count,start", [(1, 0), (8, 0), (8, 4), (8, 7)])
+def test_geometry_prompt_groups_reuse_vision_and_preserve_each_detector_and_tracker(frame_count, start):
+    texts = ["left hand", "right hand", "cup"]
+    geometry = [
+        {start: {"boxes": [[0, 0, 0.5, 0.5]]}},
+        {0: {"boxes": [[0.5, 0, 0.5, 0.5], [0, 0.5, 0.5, 0.5]]}},
+        None,
+    ]
+    frames = torch.zeros(frame_count, 3, 8, 8)
+
+    def predictor():
+        model = CPUInteractiveVideoBatch()
+        model.detector = PrefetchingDetector()
+        return model, model._init_state_from_images(frames, 8, 8, False, False)
+
+    def propagate(stream, initial):
+        result = {start: initial}
+        if start < frame_count - 1:
+            result.update(stream(start, frame_count - 1, False))
+        if start:
+            result.update(stream(start, frame_count - 1, True))
+        return result
+
+    model, parent = predictor()
+    _, initial = model.add_text_prompts(parent, start, texts, geometry_prompts=geometry)
+    results = propagate(lambda *args: model.propagate_in_video_batch(parent, *args), initial)
+    assert sorted(results) == list(range(frame_count))
+    assert len(model.detector.image_batches) == frame_count
+    for i, (text, prompts) in enumerate(zip(texts, geometry, strict=True)):
+        single, state = predictor()
+        _, first = single.add_prompt(state, start, text_str=text, geometry_prompts=prompts)
+        expected = propagate(lambda *args: single.propagate_in_video(state, *args), first)
+        assert model.detector.requests[text] == single.detector.requests[text]
+        assert parent["text_prompt_states"][i]["tracker_metadata"]["frames"] == state["tracker_metadata"]["frames"]
+        for frame in expected:
+            assert torch.equal(results[frame][i]["mask"], expected[frame]["mask"])
+
+
+def test_failed_state_initialization_stops_async_frame_loading(monkeypatch):
+    from sam3.model import sam3_video_inference
+
+    model = CPUVideoBatch()
+    model.image_mean = model.image_std = (0.5,) * 3
+    loader = sam3_video_inference.AsyncImageFrameLoader.__new__(
+        sam3_video_inference.AsyncImageFrameLoader
+    )
+    closed = []
+    monkeypatch.setattr(loader, "close", lambda: closed.append(True))
+    monkeypatch.setattr(sam3_video_inference, "load_resource_as_video_frames",
+                        lambda **kwargs: (loader, 8, 8))
+
+    def fail(*args):
+        raise RuntimeError("could not create initial model state")
+
+    monkeypatch.setattr(model, "_init_state_from_images", fail)
+    with pytest.raises(RuntimeError, match="could not create initial model state"):
+        model.init_state("/frames", async_loading_frames=True)
+    assert closed == [True]

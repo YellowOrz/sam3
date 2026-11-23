@@ -82,6 +82,14 @@ class Sam3VideoPredictor(Sam3BasePredictor):
 
     @torch.inference_mode()
     def handle_request(self, request):
+        if request["type"] == "close_session" and request.get("cancel_frame_loading"):
+            from sam3.model.io_utils import AsyncImageFrameLoader
+
+            session = self._all_inference_states.get(request["session_id"])
+            if session is not None:
+                frames = session["state"]["input_batch"].img_batch
+                if isinstance(frames, AsyncImageFrameLoader):
+                    frames.close()
         if request["type"] == "register_text_prompt_sessions":
             session = self._get_session(request["session_id"])
             states = session["state"].get("text_prompt_states")
@@ -99,7 +107,14 @@ class Sam3VideoPredictor(Sam3BasePredictor):
             self._extend_expiration_time(session)
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
                 frame_idx, outputs = self.model.add_text_prompts(
-                    session["state"], request["frame_index"], request["texts"]
+                    session["state"],
+                    request["frame_index"],
+                    request["texts"],
+                    **(
+                        {"geometry_prompts": request["geometry_prompts"]}
+                        if "geometry_prompts" in request
+                        else {}
+                    ),
                 )
             return {"frame_index": frame_idx, "outputs": outputs}
         if request["type"] == "add_geometry_prompts":
