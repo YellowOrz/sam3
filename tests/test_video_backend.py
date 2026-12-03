@@ -230,6 +230,70 @@ def test_custom_start_covers_all_frames_in_one_session(tmp_path, start, directio
     assert [f["frame_index"] for f in metadata["mask_scores"]["frames"]] == [0, 1, 2]
 
 
+@pytest.mark.parametrize("prompt_count", [1, 2])
+def test_segment_group_restores_anchor_masks_and_only_original_scores(
+    tmp_path, monkeypatch, prompt_count
+):
+    def output(query, objects, detection=None, tracking=None):
+        masks = np.zeros((len(objects), 2, 4), dtype=bool)
+        for mask, pixels in zip(masks, objects.values(), strict=True):
+            mask.flat[list(pixels)] = True
+        return {
+            "out_obj_ids": np.array(list(objects)) + 100 * query,
+            "out_binary_masks": masks,
+            "out_probs": detection,
+            "out_tracker_probs": tracking,
+        }
+
+    def for_prompts(make_output):
+        outputs = [make_output(query) for query in range(prompt_count)]
+        return outputs if prompt_count > 1 else outputs[0]
+
+    class AnchorPredictor:
+        def handle_request(self, request):
+            assert request["frame_index"] == 1
+            outputs = for_prompts(lambda query: output(
+                query, {7: (0, 1, 2), 8: (2, 3), 9: (0,), 10: (4,), 11: (), 12: (1,), 13: (5,)},
+                [0.75, None, 0.6, 0.7, 0.8, 0.9, 0.5], [None, 0.64, None, None, None, None, None],
+            ))
+            return {"outputs": outputs}
+
+        def handle_stream_request(self, request):
+            if request["propagation_direction"] == "forward":
+                yield {"frame_index": 1, "outputs": for_prompts(lambda query: output(
+                    query, {8: (), 9: (0,)}, [0.99, 0.5], [0.98, 0.55]
+                ))}
+                yield {"frame_index": 2, "outputs": for_prompts(lambda query: output(query, {}))}
+            else:
+                yield {"frame_index": 0, "outputs": for_prompts(lambda query: output(
+                    query, {7: (1,) if query == 0 else (), 8: (3,), 10: (), 11: (4,), 12: (1,)}
+                ))}
+
+    written = []
+    monkeypatch.setattr(
+        video_outputs, "write_interactive_outputs", lambda state, **kw: written.append(state)
+    )
+    backend._segment_group(
+        AnchorPredictor(), tmp_path / "video", video_outputs.VideoInfo(4, 2, 3, 30),
+        tmp_path, [(str(i), tmp_path / str(i), None) for i in range(prompt_count)],
+        0, lambda *_: None, start_frame_index=1, render_preview=False,
+        phase=lambda *_: None, session_id="test",
+    )
+    left = written[0]
+    assert set(left.cache[1]) == {7, 8, 9}
+    assert np.flatnonzero(left.cache[1][7]).tolist() == [1, 2]
+    assert np.flatnonzero(left.cache[1][8]).tolist() == [3]
+    assert np.flatnonzero(left.cache[1][9]).tolist() == [0]
+    assert left.probability_cache[1] == {7: 0.75, 9: 0.5}
+    assert left.tracking_probability_cache[1] == {8: 0.64, 9: 0.55}
+    if prompt_count > 1:
+        right = written[1]
+        assert set(right.cache[1]) == {108, 109, 112}
+        assert np.flatnonzero(right.cache[1][108]).tolist() == [2, 3]
+        assert right.probability_cache[1] == {109: 0.5, 112: 0.9}
+        assert right.tracking_probability_cache[1] == {108: 0.64, 109: 0.55}
+
+
 def test_single_frame_needs_no_stream(tmp_path):
     Image.new("RGB", (10, 8)).save(tmp_path / "00000.jpg")
     predictor = Predictor()

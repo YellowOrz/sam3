@@ -19,7 +19,12 @@ def test_phase_boundaries_include_normalization_and_always_close(tmp_path, monke
             clock[0] += 2
             return {'session_id': 'test'} if kind == 'start_session' else {'outputs': {}}
         def handle_stream_request(self, body):
-            for index in range(frames):
+            order = (
+                range(start, frames)
+                if body['propagation_direction'] == 'forward'
+                else range(start - 1, -1, -1)
+            )
+            for index in order:
                 clock[0] += 3
                 yield {'frame_index': index, 'outputs': {}}
     def normalize(_):
@@ -43,12 +48,18 @@ def test_phase_boundaries_include_normalization_and_always_close(tmp_path, monke
     else:
         call()
     assert requests[-1] == 'close_session'
-    assert events[0][0] == 'sam3' and events[-1][0] == 'cleanup'
-    assert events[-1][2] - events[-1][1] == 2
-    assert events[0][3] is (failure != 'sam3')
+    stages = ['sam3', 'sam3', 'cleanup']
     if failure != 'sam3':
-        assert events[1][0] == 'encoding' and events[1][2] - events[1][1] == 11
-        assert events[1][3] is (failure != 'encoding')
+        stages.insert(2, 'encoding')
+        assert events[2][2] - events[2][1] == 11
+        assert events[2][3] is (failure != 'encoding')
+    assert [stage for stage, *_ in events] == stages
+    assert events[0][2:] == (2, True)
+    assert events[1][3] is (failure != 'sam3')
+    assert events[-1][2] - events[-1][1] == 2
+    if failure is None:
+        propagated_frames = frames - int(start == frames - 1)
+        assert events[1][2] - events[1][1] == 3 + 4 * propagated_frames
     assert sum(end - begin for _, begin, end, _ in events) == clock[0]
 
 
@@ -75,6 +86,7 @@ def test_batch_timing_counts_phases_not_frames_and_preserves_prompt_workload(tmp
         phase=lambda *a: events.append(a), prompt_done=lambda *a: prompts.append(a))
     blocks = 1 if not chunk else (3 + chunk - 1)//chunk
     assert result['frames'] == 3 and result['prompt_count'] == len(prompts) == 2
-    assert sum(stage == 'sam3' for stage, *_ in events) == blocks * 2
+    # Each clip reports session initialization and propagation separately.
+    assert sum(stage == 'sam3' for stage, *_ in events) == blocks * len(prompts) * 2
     assert sum(stage == 'decoding' for stage, *_ in events) == 2
     assert all(complete for _, _, _, complete in events)

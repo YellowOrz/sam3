@@ -24,7 +24,12 @@ def multiplex_base():
         for node in ast.parse(path.read_text()).body
         if isinstance(node, ast.ClassDef) and node.name == "Sam3MultiplexBase"
     )
-    names = {"_associate_det_trk", "_process_hotstart", "_process_hotstart_gpu"}
+    names = {
+        "_associate_det_trk",
+        "_process_hotstart",
+        "_process_hotstart_gpu",
+        "_suppress_overlapping_based_on_recent_occlusion",
+    }
     methods = [
         node
         for node in cls.body
@@ -35,6 +40,74 @@ def multiplex_base():
         compile(ast.Module(body=methods, type_ignores=[]), str(path), "exec"), namespace
     )
     return SimpleNamespace(**{name: namespace[name] for name in names})
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("variant", ["sam3", "multiplex", "multiplex_allow"])
+@pytest.mark.parametrize(
+    "occlusion,removed,expected",
+    [
+        ((-1, -1), (False, False), (False, False)),
+        ((100002, -1), (False, False), (False, False)),
+        ((-1, 100002), (False, True), (False, True)),
+        ((40, 100002), (True, False), (True, False)),
+        ((40, 50), (True, True), (False, False)),
+        ((100000, 100001), (False, False), (False, True)),
+        ((100001, 100001), (False, False), (False, False)),
+    ],
+)
+def test_occlusion_priority_and_direction(
+    multiplex_base, variant, reverse, occlusion, removed, expected
+):
+    model = SimpleNamespace(
+        rank=0,
+        suppress_overlapping_based_on_recent_occlusion_threshold=0.5,
+        allow_unoccluded_to_suppress=variant == "multiplex_allow",
+    )
+    model._get_objects_to_suppress_based_on_most_recently_occluded = (
+        Sam3VideoBase._get_objects_to_suppress_based_on_most_recently_occluded.__get__(
+            model
+        )
+    )
+    # Mirror real frame indices around 100000, keeping the never-occluded marker.
+    last_occluded = torch.tensor([
+        200000 - frame if reverse and frame >= 0 else frame for frame in occlusion
+    ])
+    ids = np.array([10, 20])
+    masks = torch.ones(2, 4, 4)
+    prev = {
+        "obj_ids_all_gpu": ids,
+        "obj_id_to_last_occluded": {
+            obj_id: last_occluded[idx : idx + 1] for idx, obj_id in enumerate(ids)
+            if last_occluded[idx] != -1
+        },
+    }
+    if variant == "sam3":
+        updated = Sam3VideoBase._suppress_overlapping_based_on_recent_occlusion(
+            model, 100005, masks, prev, {},
+            {obj_id for obj_id, flag in zip(ids, removed) if flag}, reverse,
+        )
+    else:
+        updated = multiplex_base._suppress_overlapping_based_on_recent_occlusion(
+            model, 100005, masks, prev,
+            {"gpu_metadata": {"last_occluded_tensor": last_occluded}},
+            torch.tensor(removed), reverse,
+        )
+    if variant == "multiplex_allow" and occlusion == (100002, -1):
+        expected = (True, False)
+    assert (updated < 0).all(dim=(1, 2)).tolist() == list(expected)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_occlusion_legacy_removed_sentinel_does_not_suppress_never_occluded(reverse):
+    model = SimpleNamespace(
+        rank=0, suppress_overlapping_based_on_recent_occlusion_threshold=0.5
+    )
+    suppressed = Sam3VideoBase._get_objects_to_suppress_based_on_most_recently_occluded(
+        model, torch.ones(2, 4, 4, dtype=torch.bool), torch.tensor([-1, 100000]),
+        [0, 1], reverse=reverse,
+    )
+    assert suppressed.tolist() == [False, True]
 
 
 def associate(det, trk, use_iom=False, keep=None):

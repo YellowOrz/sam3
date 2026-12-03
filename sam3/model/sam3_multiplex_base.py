@@ -24,7 +24,6 @@ from sam3.model.sam3_video_base import (
     RealizedAssociateDetTrkresult,
     Sam3VideoBase,
 )
-from sam3.perflib.masks_ops import mask_iou
 from sam3.train.masks_ops import rle_encode
 from torch import nn, Tensor
 
@@ -1460,12 +1459,6 @@ class Sam3MultiplexBase(Sam3VideoBase):
             assert len(obj_ids_global) == batch_size, (
                 f"Mismatch in number of objects: {len(obj_ids_global)} vs {batch_size}"
             )
-            NEVER_OCCLUDED = -1
-            ALWAYS_OCCLUDED = 100000  # This value should be larger than any possible frame index, indicates that the object was removed by hotstart logic
-
-            # GPU-vectorized: Build last_occluded_prev tensor without iteration/syncs
-            device = binary_tracker_low_res_masks_global.device
-
             # Get last_occluded from UPDATED gpu_metadata (already in correct index space from _process_hotstart_gpu)
             gpu_metadata_new = tracker_metadata_new["gpu_metadata"]
             last_occluded_prev = gpu_metadata_new["last_occluded_tensor"]
@@ -1476,19 +1469,13 @@ class Sam3MultiplexBase(Sam3VideoBase):
                 f"This indicates gpu_metadata tensors are out of sync."
             )
 
-            # Set ALWAYS_OCCLUDED for removed objects (fully vectorized, no sync!)
-            last_occluded_prev = torch.where(
-                to_remove_mask,
-                torch.full_like(last_occluded_prev, ALWAYS_OCCLUDED),
-                last_occluded_prev,
-            )
-
             to_suppress = self._get_objects_to_suppress_based_on_most_recently_occluded(
                 binary_tracker_low_res_masks_global,
                 last_occluded_prev,
                 obj_ids_global,
                 frame_idx,
                 reverse,
+                is_removed=to_remove_mask,
             )
 
             # Update metadata with occlusion information (fully vectorized)
@@ -1630,104 +1617,6 @@ class Sam3MultiplexBase(Sam3VideoBase):
             obj_id_to_mask[obj_id] = mask  # (1, H_video, W_video)
 
         return obj_id_to_mask
-
-    # pyre-fixme[14]: `_get_objects_to_suppress_based_on_most_recently_occluded`
-    #  overrides method defined in `Sam3VideoBase` inconsistently.
-    def _get_objects_to_suppress_based_on_most_recently_occluded(
-        self,
-        binary_low_res_masks: Tensor,
-        last_occluded: Tensor,  # GPU tensor (N_obj,) with frame indices
-        obj_ids: np.ndarray,  # numpy array of object IDs
-        # pyre-fixme[9]: frame_idx has type `int`; used as `None`.
-        frame_idx: int = None,
-        reverse: bool = False,
-    ):
-        # Suppress overlapping masks for objects that were most recently occluded
-        assert binary_low_res_masks.dtype == torch.bool, (
-            f"Expected boolean tensor, got {binary_low_res_masks.dtype}"
-        )
-        to_suppress = torch.zeros(
-            binary_low_res_masks.size(0),
-            device=binary_low_res_masks.device,
-            dtype=torch.bool,
-        )
-        if len(obj_ids) <= 1:
-            return to_suppress
-
-        iou = mask_iou(binary_low_res_masks, binary_low_res_masks)  # [N,N]
-
-        # Create masks for upper triangular matrix (i < j) and IoU threshold
-        mask_iou_thresh = (
-            iou >= self.suppress_overlapping_based_on_recent_occlusion_threshold
-        )
-        overlapping_pairs = torch.triu(mask_iou_thresh, diagonal=1)  # [N,N]
-
-        last_occ_expanded_i = last_occluded.unsqueeze(1)  # (N, 1)
-        last_occ_expanded_j = last_occluded.unsqueeze(0)  # (1, N)
-        cmp_op = torch.gt if not reverse else torch.lt
-
-        if self.allow_unoccluded_to_suppress:
-            # Suppress most recently occluded
-            suppress_i_mask = overlapping_pairs & cmp_op(
-                last_occ_expanded_i, last_occ_expanded_j
-            )
-
-            suppress_j_mask = overlapping_pairs & cmp_op(
-                last_occ_expanded_j, last_occ_expanded_i
-            )
-        else:
-            # Suppress most recently occluded
-            suppress_i_mask = (
-                overlapping_pairs
-                & cmp_op(
-                    last_occ_expanded_i, last_occ_expanded_j
-                )  # (last_occ_expanded_i > last_occ_expanded_j)
-                & (last_occ_expanded_j > -1)
-                # j can suppress i only if j was previously occluded
-            )
-
-            suppress_j_mask = (
-                overlapping_pairs
-                & cmp_op(last_occ_expanded_j, last_occ_expanded_i)
-                & (
-                    last_occ_expanded_i > -1
-                )  # i can suppress j only if i was previously occluded
-            )
-
-        # Apply suppression
-        to_suppress = suppress_i_mask.any(dim=1) | suppress_j_mask.any(dim=0)
-
-        # Log for debugging
-        if (
-            self.rank == 0
-            and logger.isEnabledFor(logging.DEBUG)
-            and frame_idx is not None
-        ):
-            suppress_i_mask = suppress_i_mask.cpu().numpy()
-            suppress_j_mask = suppress_j_mask.cpu().numpy()
-            # pyre-fixme[9]: last_occluded has type `Tensor`; used as `ndarray`.
-            last_occluded = last_occluded.cpu().numpy()
-
-            # Find all suppression pairs without using torch.where
-            batch_size = suppress_i_mask.shape[0]
-
-            # Log i-suppression cases (where i gets suppressed in favor of j)
-            for i in range(batch_size):
-                for j in range(batch_size):
-                    if suppress_i_mask[i, j]:
-                        logger.debug(
-                            f"{frame_idx=}: Suppressing obj {obj_ids[i]} last occluded {last_occluded[i]} in favor of {obj_ids[j]} last occluded {last_occluded[j]}"
-                        )
-
-            # Log j-suppression cases (where j gets suppressed in favor of i)
-            for i in range(batch_size):
-                for j in range(batch_size):
-                    if suppress_j_mask[i, j]:
-                        logger.debug(
-                            f"{frame_idx=}: Suppressing obj {obj_ids[j]} last occluded {last_occluded[j]} in favor of {obj_ids[i]} last occluded {last_occluded[i]}"
-                        )
-
-        return to_suppress
 
     def _propogate_tracker_one_frame_local_gpu(
         self,

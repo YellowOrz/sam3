@@ -1073,7 +1073,8 @@ class Sam3TrackerBase(torch.nn.Module):
 
         if self.trim_past_non_cond_mem_for_eval and not self.training:
             r = self.memory_temporal_stride_for_eval
-            past_frame_idx = frame_idx - r * self.num_maskmem
+            step = -1 if track_in_reverse else 1
+            past_frame_idx = frame_idx - step * r * self.num_maskmem
             past_out = output_dict["non_cond_frame_outputs"].get(past_frame_idx, None)
 
             if past_out is not None:
@@ -1089,7 +1090,7 @@ class Sam3TrackerBase(torch.nn.Module):
             if (
                 self.use_memory_selection and not self.offload_output_to_cpu_for_eval
             ):  ## design for memory selection, trim too old frames to save memory
-                far_old_frame_idx = frame_idx - 20 * self.max_obj_ptrs_in_encoder
+                far_old_frame_idx = frame_idx - step * 20 * self.max_obj_ptrs_in_encoder
                 past_out = output_dict["non_cond_frame_outputs"].get(
                     far_old_frame_idx, None
                 )

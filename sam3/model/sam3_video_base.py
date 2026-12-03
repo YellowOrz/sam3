@@ -1273,34 +1273,30 @@ class Sam3VideoBase(nn.Module):
             assert (
                 len(obj_ids_global) == batch_size
             ), f"Mismatch in number of objects: {len(obj_ids_global)} vs {batch_size}"
-            NEVER_OCCLUDED = -1
-            ALWAYS_OCCLUDED = 100000  # This value should be larger than any possible frame index, indicates that the object was removed by hotstart logic
+            never_occluded = torch.full(
+                (1,), -1, device=tracker_low_res_masks_global.device, dtype=torch.long
+            )
             last_occluded_prev = torch.cat(
                 [
                     tracker_metadata_prev["obj_id_to_last_occluded"].get(
-                        obj_id,
-                        torch.full(
-                            (1,),
-                            fill_value=(
-                                NEVER_OCCLUDED
-                                if obj_id not in obj_ids_newly_removed
-                                else ALWAYS_OCCLUDED
-                            ),
-                            device=binary_tracker_low_res_masks_global.device,
-                            dtype=torch.long,
-                        ),
+                        obj_id, never_occluded
                     )
                     for obj_id in obj_ids_global
                 ],
                 dim=0,
             )
+            is_removed = torch.tensor(
+                [obj_id in obj_ids_newly_removed for obj_id in obj_ids_global],
+                device=last_occluded_prev.device,
+                dtype=torch.bool,
+            )
             to_suppress = self._get_objects_to_suppress_based_on_most_recently_occluded(
                 binary_tracker_low_res_masks_global,
-                # pyre-fixme[6]: For 2nd argument expected `List[int]` but got `Tensor`.
                 last_occluded_prev,
                 obj_ids_global,
                 frame_idx,
                 reverse,
+                is_removed=is_removed,
             )
 
             # Update metadata with occlusion information
@@ -1491,11 +1487,12 @@ class Sam3VideoBase(nn.Module):
     def _get_objects_to_suppress_based_on_most_recently_occluded(
         self,
         binary_low_res_masks: Tensor,
-        last_occluded: List[int],
+        last_occluded: Tensor,
         obj_ids: List[int],
         # pyre-fixme[9]: frame_idx has type `int`; used as `None`.
         frame_idx: int = None,
         reverse: bool = False,
+        is_removed: Optional[Tensor] = None,
     ):
         # Suppress overlapping masks for objects that were most recently occluded
         assert (
@@ -1517,28 +1514,24 @@ class Sam3VideoBase(nn.Module):
         )
         overlapping_pairs = torch.triu(mask_iou_thresh, diagonal=1)  # [N,N]
 
-        # pyre-fixme[16]: `List` has no attribute `unsqueeze`.
-        last_occ_expanded_i = last_occluded.unsqueeze(1)  # (N, 1)
-        # pyrefly: ignore [missing-attribute]
-        last_occ_expanded_j = last_occluded.unsqueeze(0)  # (1, N)
-        # Suppress most recently occluded
-        cmp_op = torch.gt if not reverse else torch.lt
-        suppress_i_mask = (
-            overlapping_pairs
-            & cmp_op(
-                last_occ_expanded_i, last_occ_expanded_j
-            )  # (last_occ_expanded_i > last_occ_expanded_j)
-            & (
-                last_occ_expanded_j > -1
-            )  # j can suppress i only if i was previously occluded
+        if is_removed is None:
+            is_removed = last_occluded == 100000  # Legacy removed sentinel.
+        never_occluded = (last_occluded == -1) & ~is_removed
+        tier = torch.where(is_removed, 2, torch.where(never_occluded, 0, 1))
+        tier_i, tier_j = tier[:, None], tier[None, :]
+        frame_cmp = torch.lt if reverse else torch.gt
+        more_recently_occluded = (
+            (tier_i == 1)
+            & (tier_j == 1)
+            & frame_cmp(last_occluded[:, None], last_occluded[None, :])
         )
-        suppress_j_mask = (
-            overlapping_pairs
-            & cmp_op(last_occ_expanded_j, last_occ_expanded_i)
-            & (
-                last_occ_expanded_i > -1
-            )  # i can suppress j only if j was previously occluded
-        )
+        if getattr(self, "allow_unoccluded_to_suppress", False):
+            lower_priority = tier_i > tier_j
+        else:
+            lower_priority = (tier_i == 2) & (tier_j < 2)
+        suppress = lower_priority | more_recently_occluded
+        suppress_i_mask = overlapping_pairs & suppress
+        suppress_j_mask = overlapping_pairs & suppress.T
         # Apply suppression
         to_suppress = suppress_i_mask.any(dim=1) | suppress_j_mask.any(dim=0)
 
@@ -1550,7 +1543,6 @@ class Sam3VideoBase(nn.Module):
         ):
             suppress_i_mask = suppress_i_mask.cpu().numpy()
             suppress_j_mask = suppress_j_mask.cpu().numpy()
-            # pyre-fixme[16]: `List` has no attribute `cpu`.
             last_occluded = last_occluded.cpu().numpy()
 
             # Find all suppression pairs without using torch.where

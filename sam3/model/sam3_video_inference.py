@@ -17,6 +17,7 @@ from sam3.model.box_ops import box_xywh_to_cxcywh, box_xyxy_to_xywh
 from sam3.model.data_misc import BatchedDatapoint, convert_my_tensors, FindStage
 from sam3.model.geometry_encoders import Prompt
 from sam3.model.io_utils import AsyncImageFrameLoader, IMAGE_EXTS, load_resource_as_video_frames
+from sam3.model.sam3_base_predictor import _clone_state_to_cpu, _restore_state_from_cpu
 from sam3.model.sam3_tracker_utils import fill_holes_in_mask_scores
 from sam3.model.sam3_video_base import MaskletConfirmationStatus, Sam3VideoBase
 from sam3.model.utils.misc import copy_data_to_device
@@ -151,6 +152,8 @@ class Sam3VideoInference(Sam3VideoBase):
         inference_state["tracker_metadata"] = {}
         inference_state["feature_cache"] = {}
         inference_state["cached_frame_outputs"] = {}
+        if self.rank == 0:
+            inference_state["cached_frame_scores"] = {}
         inference_state["action_history"] = []  # for logging user actions
         inference_state["is_image_only"] = is_image_only
         return inference_state
@@ -186,6 +189,17 @@ class Sam3VideoInference(Sam3VideoBase):
         if shared is not None:
             inference_state["feature_cache"]["shared_visual_features"] = shared
         inference_state["cached_frame_outputs"].clear()
+        for key in (
+            "cached_frame_scores",
+            "_clean_anchor_frame",
+            "_bidirectional_anchor",
+            "_propagated_full_frames",
+            "_propagated_partial_frames",
+            "_pending_partial_obj_ids",
+        ):
+            inference_state.pop(key, None)
+        if self.rank == 0:
+            inference_state["cached_frame_scores"] = {}
         inference_state["action_history"].clear()  # for logging user actions
 
     def _construct_initial_input_batch(self, inference_state, images):
@@ -306,28 +320,28 @@ class Sam3VideoInference(Sam3VideoBase):
 
         return boxes_cxcywh, box_labels, new_visual_prompt
 
+    def _resolve_start_frame_idx(self, inference_state, start_frame_idx, reverse):
+        if start_frame_idx is not None:
+            return start_frame_idx
+        anchor = inference_state.get("_bidirectional_anchor")
+        if anchor is not None and anchor["first_reverse"] != reverse:
+            return anchor["frame_idx"]
+        for frame_idx, out in enumerate(inference_state["previous_stages_out"]):
+            if out is not None:
+                return frame_idx
+        raise RuntimeError(
+            "No prompts are received on any frames. "
+            "Please add prompt on at least one frame before propagation."
+        )
+
     def _get_processing_order(
         self, inference_state, start_frame_idx, max_frame_num_to_track, reverse
     ):
-        """! @brief 计算单向传播的帧范围和访问顺序。
-
-        @return ``(processing_order, end_frame_idx)``。
-
-        未指定起点时，以最早已经产生提示/输出的帧为锚点；反向传播从锚点前一帧
-        开始，避免再次覆盖该锚点的即时结果。
-        """
+        """Return the inclusive tracking range, excluding the anchor in reverse."""
         num_frames = inference_state["num_frames"]
-        previous_stages_out = inference_state["previous_stages_out"]
-        if all(out is None for out in previous_stages_out) and start_frame_idx is None:
-            raise RuntimeError(
-                "No prompts are received on any frames. Please add prompt on at least one frame before propagation."
-            )
-        # set start index, end index, and processing order
-        if start_frame_idx is None:
-            # default: start from the earliest frame with input points
-            start_frame_idx = min(
-                t for t, out in enumerate(previous_stages_out) if out is not None
-            )
+        start_frame_idx = self._resolve_start_frame_idx(
+            inference_state, start_frame_idx, reverse
+        )
         if max_frame_num_to_track is None:
             # default: track all the frames in the video
             max_frame_num_to_track = num_frames
@@ -340,6 +354,66 @@ class Sam3VideoInference(Sam3VideoBase):
             end_frame_idx = min(end_frame_idx, num_frames - 1)
             processing_order = range(start_frame_idx, end_frame_idx + 1)
         return processing_order, end_frame_idx
+
+    def _prepare_bidirectional_anchor(
+        self, inference_state, start_frame_idx, reverse, run_full=True
+    ):
+        """Snapshot the prompt frame or restore it before tracking the other side."""
+        anchor = inference_state.get("_bidirectional_anchor")
+        if anchor is not None and anchor["frame_idx"] != start_frame_idx:
+            inference_state.pop("_bidirectional_anchor")
+            anchor = None
+        if anchor is not None:
+            if anchor["first_reverse"] == reverse:
+                return
+            inference_state.pop("_bidirectional_anchor")
+            if not run_full:
+                return
+            first_metadata = inference_state["tracker_metadata"]
+            inference_state["tracker_inference_states"] = []
+            states, metadata = _restore_state_from_cpu(anchor["tracker_state"], {})
+            for state in states:
+                state["cached_features"] = inference_state["feature_cache"]
+            metadata["max_obj_id"] = max(
+                metadata["max_obj_id"], first_metadata["max_obj_id"]
+            )
+            for obj_id, score in first_metadata["obj_id_to_score"].items():
+                metadata["obj_id_to_score"].setdefault(obj_id, score)
+            for frame_idx, scores in first_metadata[
+                "obj_id_to_tracker_score_frame_wise"
+            ].items():
+                metadata["obj_id_to_tracker_score_frame_wise"][frame_idx].update(scores)
+            if self.rank == 0:
+                suppressed = metadata["rank0_metadata"]["suppressed_obj_ids"]
+                for frame_idx, obj_ids in first_metadata["rank0_metadata"][
+                    "suppressed_obj_ids"
+                ].items():
+                    suppressed[frame_idx].update(obj_ids)
+            inference_state["tracker_inference_states"] = states
+            inference_state["tracker_metadata"] = metadata
+            return
+
+        if not run_full:
+            return
+        clean_frame = inference_state.pop("_clean_anchor_frame", None)
+        has_opposite_frames = (
+            start_frame_idx < inference_state["num_frames"] - 1
+            if reverse
+            else start_frame_idx > 0
+        )
+        metadata = inference_state["tracker_metadata"]
+        if clean_frame == start_frame_idx and has_opposite_frames and metadata:
+            states = inference_state["tracker_inference_states"]
+            memo = {
+                id(state["cached_features"]): None
+                for state in states
+                if "cached_features" in state
+            }
+            inference_state["_bidirectional_anchor"] = {
+                "frame_idx": start_frame_idx,
+                "first_reverse": reverse,
+                "tracker_state": _clone_state_to_cpu((states, metadata), {}, memo),
+            }
 
     @torch.inference_mode()
     def propagate_in_video(
@@ -378,9 +452,9 @@ class Sam3VideoInference(Sam3VideoBase):
         # `self.add_prompt` call will be done in eager mode to fill in the decoder buffers
         # such as positional encoding cache)
         detector_only = inference_state.get("detector_only", False)
-        if not detector_only:
-            self._compile_model()
-
+        start_frame_idx = self._resolve_start_frame_idx(
+            inference_state, start_frame_idx, reverse
+        )
         processing_order, end_frame_idx = self._get_processing_order(
             inference_state,
             start_frame_idx,
@@ -392,6 +466,18 @@ class Sam3VideoInference(Sam3VideoBase):
             processing_order = range(
                 processing_order.start + 1, processing_order.stop, -1
             )
+        if not detector_only:
+            self._prepare_bidirectional_anchor(
+                inference_state,
+                start_frame_idx,
+                reverse,
+                run_full=bool(processing_order),
+            )
+        if not processing_order:
+            return
+        if not detector_only:
+            self._compile_model()
+        lo, hi = sorted((processing_order[0], processing_order[-1]))
 
         # 检测器也要了解传播边界，才能让分布式帧调度与本次跟踪范围一致。
         inference_state["feature_cache"]["tracking_bounds"] = {
@@ -463,10 +549,8 @@ class Sam3VideoInference(Sam3VideoBase):
                         else yield_frame_idx - unconfirmed_status_delay
                     )
 
-                    # Clamp the frame index to stay within video bounds
-                    num_frames = inference_state["num_frames"]
                     unconfirmed_status_frame_idx = max(
-                        0, min(unconfirmed_status_frame_idx, num_frames - 1)
+                        lo, min(unconfirmed_status_frame_idx, hi)
                     )
 
                     unconfirmed_obj_ids = unconfirmed_obj_ids_per_frame.get(
@@ -487,9 +571,13 @@ class Sam3VideoInference(Sam3VideoBase):
                         suppressed_obj_ids=suppressed_obj_ids,
                         removed_obj_ids=hotstart_removed_obj_ids,
                         unconfirmed_obj_ids=unconfirmed_obj_ids,
+                        obj_id_to_score=yield_out["obj_id_to_score"],
                     )
                 else:
                     postprocessed_out = None  # no output on other GPUs
+                inference_state.setdefault("_propagated_full_frames", set()).add(
+                    yield_frame_idx
+                )
                 frame_outputs.append((yield_frame_idx, postprocessed_out))
             yield frame_outputs
 
@@ -572,12 +660,17 @@ class Sam3VideoInference(Sam3VideoBase):
             num_prompts
         )
         self._run_text_batch_detection(inference_state, frame_idx, reverse=False)
-        outputs = [
-            self._postprocess_output(
-                state, self._run_single_frame_inference(state, frame_idx, reverse=False)
+        outputs = []
+        for state in states:
+            out = self._run_single_frame_inference(state, frame_idx, reverse=False)
+            self._cache_frame_outputs(
+                state,
+                frame_idx,
+                out["obj_id_to_mask"],
+                obj_id_to_score=out["obj_id_to_score"],
             )
-            for state in states
-        ]
+            state["_clean_anchor_frame"] = frame_idx
+            outputs.append(self._postprocess_output(state, out))
         return frame_idx, outputs
 
     def _run_text_batch_detection(self, inference_state, frame_idx, reverse):
@@ -614,10 +707,19 @@ class Sam3VideoInference(Sam3VideoBase):
         states = inference_state.get("text_prompt_states")
         if not states:
             raise ValueError("initialize the session with add_text_prompts first")
+        resolved_start = self._resolve_start_frame_idx(
+            states[0], start_frame_idx, reverse
+        )
         run_detection = "text_batch_input" in inference_state
         if hasattr(self, "parse_action_history_for_propagation"):
             modes = [
-                self.parse_action_history_for_propagation(state)[0] for state in states
+                self.parse_action_history_for_propagation(
+                    state,
+                    start_frame_idx=resolved_start,
+                    max_frame_num_to_track=max_frame_num_to_track,
+                    reverse=reverse,
+                )[0]
+                for state in states
             ]
             if len(set(modes)) != 1 or modes[0] not in (
                 "propagation_full",
@@ -626,11 +728,17 @@ class Sam3VideoInference(Sam3VideoBase):
                 raise ValueError("text batches require aligned, unedited text tasks")
             run_detection = run_detection and modes[0] == "propagation_full"
         order, _ = self._get_processing_order(
-            states[0], start_frame_idx, max_frame_num_to_track, reverse
+            states[0], resolved_start, max_frame_num_to_track, reverse
         )
+        if not order:
+            for state in states:
+                self._prepare_bidirectional_anchor(
+                    state, resolved_start, reverse, run_full=False
+                )
+            return
         generators = [
             self._propagate_in_video_frames(
-                state, start_frame_idx, max_frame_num_to_track, reverse
+                state, resolved_start, max_frame_num_to_track, reverse
             )
             for state in states
         ]
@@ -720,9 +828,6 @@ class Sam3VideoInference(Sam3VideoBase):
             export_memory_frame(inference_state, frame_idx)
         # 标记帧已计算，使后续的默认传播起点可以复用该信息。
         inference_state["previous_stages_out"][frame_idx] = "_THIS_FRAME_HAS_OUTPUTS_"
-
-        if self.rank == 0:
-            self._cache_frame_outputs(inference_state, frame_idx, obj_id_to_mask)
 
         out = {
             "obj_id_to_mask": obj_id_to_mask,
@@ -897,6 +1002,7 @@ class Sam3VideoInference(Sam3VideoBase):
         suppressed_obj_ids=None,
         removed_obj_ids=None,
         unconfirmed_obj_ids=None,
+        obj_id_to_score=None,
     ):
         """! @brief 缓存一帧对交互细化可见的对象掩码。
 
@@ -920,13 +1026,22 @@ class Sam3VideoInference(Sam3VideoBase):
                     del filtered_obj_id_to_mask[obj_id]
 
         inference_state["cached_frame_outputs"][frame_idx] = filtered_obj_id_to_mask
+        if obj_id_to_score is None:
+            obj_id_to_score = inference_state["tracker_metadata"].get(
+                "obj_id_to_score", {}
+            )
+        inference_state.setdefault("cached_frame_scores", {})[frame_idx] = {
+            obj_id: obj_id_to_score[obj_id]
+            for obj_id in filtered_obj_id_to_mask
+            if obj_id in obj_id_to_score
+        }
 
     def _build_tracker_output(
         self, inference_state, frame_idx, refined_obj_id_to_mask=None
     ):
         """! @brief 以缓存输出为基底，合并本轮交互细化得到的对象掩码。
 
-        @return 传给 tracker 的 ``obj_id -> mask`` 映射。
+        @return 对象掩码及其逐帧检测分数。
         """
         if (
             "cached_frame_outputs" in inference_state
@@ -943,7 +1058,15 @@ class Sam3VideoInference(Sam3VideoBase):
                 ), f"Refined mask data must be provided for obj_id {obj_id}"
                 obj_id_to_mask[obj_id] = refined_mask
 
-        return obj_id_to_mask
+        scores = inference_state["tracker_metadata"]["obj_id_to_score"]
+        frame_scores = inference_state.get("cached_frame_scores", {}).get(frame_idx, {})
+        obj_id_to_score = {
+            obj_id: (
+                frame_scores[obj_id] if obj_id in frame_scores else scores[obj_id]
+            )
+            for obj_id in obj_id_to_mask
+        }
+        return obj_id_to_mask, obj_id_to_score
 
     def _compile_model(self):
         """! @brief 按需编译检测器和 tracker 的热点前向图。
@@ -1355,6 +1478,15 @@ class Sam3VideoInference(Sam3VideoBase):
         out = self._run_single_frame_inference(
             inference_state, frame_idx, reverse=False
         )
+        if not detector_only:
+            if self.rank == 0:
+                self._cache_frame_outputs(
+                    inference_state,
+                    frame_idx,
+                    out["obj_id_to_mask"],
+                    obj_id_to_score=out["obj_id_to_score"],
+                )
+            inference_state["_clean_anchor_frame"] = frame_idx
         return frame_idx, self._postprocess_output(inference_state, out)
 
     @torch.autocast(device_type="cuda", dtype=torch.bfloat16)
@@ -1483,14 +1615,27 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
             )
             return
 
-        propagation_type, obj_ids = self.parse_action_history_for_propagation(
-            inference_state
+        start_frame_idx = self._resolve_start_frame_idx(
+            inference_state, start_frame_idx, reverse
         )
+        processing_order, _ = self._get_processing_order(
+            inference_state, start_frame_idx, max_frame_num_to_track, reverse
+        )
+        propagation_type, obj_ids = self.parse_action_history_for_propagation(
+            inference_state, start_frame_idx, max_frame_num_to_track, reverse
+        )
+        if propagation_type != "propagation_full":
+            self._prepare_bidirectional_anchor(
+                inference_state, start_frame_idx, reverse, run_full=False
+            )
+        if not processing_order:
+            return
         self.add_action_history(
             inference_state,
             action_type=propagation_type,
             obj_ids=obj_ids,
             frame_idx=start_frame_idx,
+            reverse=reverse,
         )
 
         # 全量路径回到父类，逐帧重新运行 detector、关联器和 tracker。
@@ -1511,16 +1656,9 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
             if propagation_type == "propagation_partial"
             else f"Fetching existing VG predictions without running any propagation (reverse={reverse})."
         )
-        processing_order, _ = self._get_processing_order(
-            inference_state,
-            start_frame_idx=start_frame_idx,
-            max_frame_num_to_track=max_frame_num_to_track,
-            reverse=reverse,
-        )
-
         tracker_metadata = inference_state["tracker_metadata"]
 
-        # 两个方向都已完成且没有新动作时，缓存已经是完整答案。
+        # 请求帧已经全部覆盖时可直接读取缓存。
         if propagation_type == "propagation_fetch":
             for frame_idx in _frame_progress(
                 processing_order,
@@ -1529,11 +1667,9 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
                 disable=not getattr(self, "progress", True),
             ):
                 if self.rank == 0:
-                    obj_id_to_mask = inference_state["cached_frame_outputs"].get(
-                        frame_idx, {}
+                    obj_id_to_mask, obj_id_to_score = self._build_tracker_output(
+                        inference_state, frame_idx
                     )
-                    # post processing - remove suppressed obj_ids
-                    obj_id_to_score = tracker_metadata["obj_id_to_score"]
                     suppressed_obj_ids = tracker_metadata["rank0_metadata"][
                         "suppressed_obj_ids"
                     ][frame_idx]
@@ -1653,12 +1789,12 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
                         )  # (1, H_video, W_video) bool
                         refined_obj_id_to_mask[obj_id] = refined_mask_video_res
 
-                    obj_id_to_mask = self._build_tracker_output(
+                    obj_id_to_mask, obj_id_to_score = self._build_tracker_output(
                         inference_state, frame_idx, refined_obj_id_to_mask
                     )
                     out = {
                         "obj_id_to_mask": obj_id_to_mask,
-                        "obj_id_to_score": tracker_metadata["obj_id_to_score"],
+                        "obj_id_to_score": obj_id_to_score,
                         "obj_id_to_tracker_score": tracker_metadata[
                             "obj_id_to_tracker_score_frame_wise"
                         ][frame_idx],
@@ -1671,25 +1807,23 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
                         frame_idx,
                         obj_id_to_mask,
                         suppressed_obj_ids=suppressed_obj_ids,
+                        obj_id_to_score=obj_id_to_score,
                     )
-                    suppressed_obj_ids = tracker_metadata["rank0_metadata"][
-                        "suppressed_obj_ids"
-                    ][frame_idx]
-                    yield [
-                        (
-                            frame_idx,
-                            self._postprocess_output(
-                                inference_state,
-                                out,
-                                suppressed_obj_ids=suppressed_obj_ids,
-                            ),
-                        )
-                    ]
+                    output = self._postprocess_output(
+                        inference_state, out, suppressed_obj_ids=suppressed_obj_ids
+                    )
                 else:
-                    yield [(frame_idx, None)]
+                    output = None
+                partial_frames = inference_state.setdefault(
+                    "_propagated_partial_frames", set()
+                )
+                partial_frames.add(frame_idx)
+                if len(partial_frames) == inference_state["num_frames"]:
+                    inference_state.pop("_pending_partial_obj_ids", None)
+                yield [(frame_idx, output)]
 
     def add_action_history(
-        self, inference_state, action_type, frame_idx=None, obj_ids=None
+        self, inference_state, action_type, frame_idx=None, obj_ids=None, reverse=None
     ):
         """! @brief 记录对象操作或传播操作，供下一次传播选择最小计算路径。
 
@@ -1711,7 +1845,17 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
             "frame_idx": frame_idx,
             "obj_ids": obj_ids,
         }
+        if reverse is not None:
+            action["reverse"] = reverse
         inference_state["action_history"].append(action)
+        if action_type in ("add", "refine"):
+            inference_state.pop("_propagated_partial_frames", None)
+            pending = inference_state.setdefault("_pending_partial_obj_ids", set())
+            pending.update(obj_ids)
+        elif action_type == "remove":
+            pending = inference_state.get("_pending_partial_obj_ids")
+            if pending is not None:
+                pending.difference_update(obj_ids)
 
     def _has_object_been_refined(self, inference_state, obj_id):
         action_history = inference_state["action_history"]
@@ -1721,57 +1865,67 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
                     return True
         return False
 
-    def parse_action_history_for_propagation(self, inference_state):
+    def parse_action_history_for_propagation(
+        self,
+        inference_state,
+        start_frame_idx=None,
+        max_frame_num_to_track=None,
+        reverse=None,
+    ):
         """! @brief 将最近动作归约为下一次传播所需的最小工作集。
 
         @return ``(propagation_type, obj_ids)``：全量 VG、对象级局部 tracker 或缓存读取。
 
-        首次传播没有任何历史，必须全量运行。若上次已覆盖一侧时间轴，则下一次会
-        覆盖另一侧；两个方向均完成且无新交互时只读取缓存。
+        只有本次请求的帧都已产出，才能使用缓存。
         """
         action_history = inference_state["action_history"]
-        if len(action_history) == 0:
-            # we run propagation for the first time
+        pending = inference_state.get("_pending_partial_obj_ids")
+        if pending is None:
+            # Older states and checkpoint replay can have only the action history.
+            pending = set()
+            for action in reversed(action_history):
+                if "propagation" in action["type"]:
+                    break
+                if action["type"] in ("add", "refine"):
+                    pending.update(action["obj_ids"])
+        if reverse is not None:
+            order, _ = self._get_processing_order(
+                inference_state, start_frame_idx, max_frame_num_to_track, reverse
+            )
+            requested_frames = set(order)
+            partial_frames = inference_state.get("_propagated_partial_frames", set())
+            if not requested_frames:
+                return "propagation_fetch", None
+            if pending:
+                if requested_frames <= partial_frames:
+                    return "propagation_fetch", None
+                return "propagation_partial", sorted(pending)
+            full_frames = inference_state.get("_propagated_full_frames", set())
+            if requested_frames <= full_frames or requested_frames <= partial_frames:
+                return "propagation_fetch", None
             return "propagation_full", None
 
-        if "propagation" in action_history[-1]["type"]:
-            if action_history[-1]["type"] in ["propagation_fetch"]:
-                # last propagation is direct fetch, we fetch existing predictions
+        # Callers without a requested range retain the legacy history interface.
+        if not action_history:
+            return "propagation_full", None
+        last = action_history[-1]
+        if last["type"] == "propagation_fetch":
+            return "propagation_fetch", None
+        propagation_modes = ("propagation_partial", "propagation_full")
+        if last["type"] in propagation_modes:
+            previous = action_history[-2] if len(action_history) > 1 else {}
+            direction = last.get("reverse")
+            end = inference_state["num_frames"] - 1
+            endpoints = (0, end) if direction is None else (end if direction else 0,)
+            opposite_ran = previous.get("type") in propagation_modes and (
+                direction is None or previous.get("reverse") != direction
+            )
+            if opposite_ran or last["frame_idx"] in endpoints:
                 return "propagation_fetch", None
-            elif action_history[-1]["type"] in [
-                "propagation_partial",
-                "propagation_full",
-            ]:
-                # we do fetch prediction if we have already run propagation twice or we have run
-                # propagation once and it is from the first frame or last frame.
-                if (
-                    len(action_history) > 1
-                    and action_history[-2]["type"]
-                    in ["propagation_partial", "propagation_full"]
-                ) or action_history[-1]["frame_idx"] in [
-                    0,
-                    inference_state["num_frames"] - 1,
-                ]:
-                    # we have run both forward and backward partial/full propagation
-                    return "propagation_fetch", None
-                else:
-                    # we have run partial/full forward or backward propagation once, need run it for the rest of the frames
-                    return action_history[-1]["type"], action_history[-1]["obj_ids"]
-
-        # parse actions since last propagation
-        obj_ids = []
-        for action in action_history[::-1]:
-            if "propagation" in action["type"]:
-                # we reached the last propagation action, stop parsing
-                break
-            if action["type"] in ["add", "refine"]:
-                obj_ids.extend(action["obj_ids"])
-            # else action["type"] == "remove": noop
-        obj_ids = list(set(obj_ids)) if len(obj_ids) > 0 else None
-        propagation_type = (
-            "propagation_partial" if obj_ids is not None else "propagation_fetch"
-        )
-        return propagation_type, obj_ids
+            return last["type"], last["obj_ids"]
+        if pending:
+            return "propagation_partial", sorted(pending)
+        return "propagation_fetch", None
 
     def remove_object(self, inference_state, obj_id, is_user_action=False):
         """! @brief 删除对象的 tracker state、全局元数据和缓存输出。
@@ -1779,37 +1933,41 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
         @param obj_id 要删除的持久对象 ID。
         @param is_user_action 是否将删除记录进交互动作历史。
         """
+        tracker_metadata = inference_state["tracker_metadata"]
         obj_rank = self._get_gpu_id_by_obj_id(inference_state, obj_id)
-        assert obj_rank is not None, f"Object {obj_id} not found in any GPU."
+        obj_id_to_score = tracker_metadata.get("obj_id_to_score", {})
+        assert (
+            obj_rank is not None or obj_id in obj_id_to_score
+        ), f"Object {obj_id} not found in any GPU."
 
         tracker_states_local = inference_state["tracker_inference_states"]
         if self.rank == obj_rank:
             self._tracker_remove_object(tracker_states_local, obj_id)
 
         if is_user_action:
+            inference_state.pop("_clean_anchor_frame", None)
+            inference_state.pop("_bidirectional_anchor", None)
             self.add_action_history(
                 inference_state, action_type="remove", obj_ids=[obj_id]
             )
 
         # update metadata
-        tracker_metadata = inference_state["tracker_metadata"]
-        _obj_ids = tracker_metadata["obj_ids_per_gpu"][obj_rank]
-        tracker_metadata["obj_ids_per_gpu"][obj_rank] = _obj_ids[_obj_ids != obj_id]
-        tracker_metadata["num_obj_per_gpu"][obj_rank] = len(
-            tracker_metadata["obj_ids_per_gpu"][obj_rank]
-        )
-        tracker_metadata["obj_ids_all_gpu"] = np.concatenate(
-            tracker_metadata["obj_ids_per_gpu"]
-        )
-        tracker_metadata["obj_id_to_score"].pop(obj_id, None)
+        if obj_rank is not None:
+            obj_ids = tracker_metadata["obj_ids_per_gpu"][obj_rank]
+            obj_ids = obj_ids[obj_ids != obj_id]
+            tracker_metadata["obj_ids_per_gpu"][obj_rank] = obj_ids
+            tracker_metadata["num_obj_per_gpu"][obj_rank] = len(obj_ids)
+            tracker_metadata["obj_ids_all_gpu"] = np.concatenate(
+                tracker_metadata["obj_ids_per_gpu"]
+            )
+        obj_id_to_score.pop(obj_id, None)
         # tracker_metadata["max_obj_id"] # we do not reuse the object id, so we do not update it here
 
         # Clean up cached frame outputs to remove references to the deleted object
-        if "cached_frame_outputs" in inference_state:
-            for frame_idx in inference_state["cached_frame_outputs"]:
-                frame_cache = inference_state["cached_frame_outputs"][frame_idx]
-                if obj_id in frame_cache:
-                    del frame_cache[obj_id]
+        if self.rank == 0:
+            for key in ("cached_frame_outputs", "cached_frame_scores"):
+                for frame_cache in inference_state.get(key, {}).values():
+                    frame_cache.pop(obj_id, None)
 
     def _get_gpu_id_by_obj_id(self, inference_state, obj_id):
         """! @brief 查找持有指定对象 tracker 状态的 rank。
@@ -1941,6 +2099,8 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
         所在 rank 的状态，低分辨率结果再广播给其他 rank 以保持输出一致。
         """
         assert obj_id is not None, "obj_id must be provided to add new points"
+        inference_state.pop("_clean_anchor_frame", None)
+        inference_state.pop("_bidirectional_anchor", None)
         tracker_metadata = inference_state["tracker_metadata"]
         if tracker_metadata == {}:
             # initialize masklet metadata if it's uninitialized (empty dict)
@@ -2105,13 +2265,14 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
             new_mask_data = data_list[0].to(self.device)
 
         if self.rank == 0:
-            obj_id_to_mask = self._build_tracker_output(
+            obj_id_to_mask, obj_id_to_score = self._build_tracker_output(
                 inference_state,
                 frame_idx,
                 {obj_id: new_mask_data} if new_mask_data is not None else None,
             )
             # post processing - remove suppressed obj_ids
-            obj_id_to_score = tracker_metadata["obj_id_to_score"]
+            if new_mask_data is not None:
+                obj_id_to_score[obj_id] = tracker_metadata["obj_id_to_score"][obj_id]
             suppressed_obj_ids = tracker_metadata["rank0_metadata"][
                 "suppressed_obj_ids"
             ][frame_idx]
@@ -2129,6 +2290,7 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
                 frame_idx,
                 obj_id_to_mask,
                 suppressed_obj_ids=suppressed_obj_ids,
+                obj_id_to_score=obj_id_to_score,
             )
             return frame_idx, self._postprocess_output(
                 inference_state, out, suppressed_obj_ids=suppressed_obj_ids

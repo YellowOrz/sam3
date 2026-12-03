@@ -12,6 +12,8 @@ from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
+
 from sam3.video_io import normalize_output_arrays
 
 API_VERSION = 1
@@ -188,10 +190,19 @@ def _segment_group(
                     request["geometry_prompts"] = geometry
             initial = predictor.handle_request(request)
             cache(start_frame_index, initial["outputs"])
-            # A forward pass at the last frame makes SAM3 treat the whole video as cached.
             directions = ["forward"] if start_frame_index < info.frame_count - 1 else []
             if start_frame_index > 0:
                 directions.append("backward")
+            initial_anchors = []
+            if len(directions) == 2:
+                initial_anchors = [
+                    (
+                        state.cache[start_frame_index],
+                        state.probability_cache[start_frame_index],
+                        state.tracking_probability_cache[start_frame_index],
+                    )
+                    for state in states
+                ]
             kind = "propagate_in_video_batch" if batch else "propagate_in_video"
             for direction in directions:
                 for result in predictor.handle_stream_request(
@@ -206,6 +217,33 @@ def _segment_group(
                     cache(result["frame_index"], result["outputs"])
             if any(len(state.cache) != info.frame_count for state in states):
                 raise ValueError("backend returned an incomplete video")
+            for state, (initial_masks, initial_detection, initial_tracking) in zip(
+                states, initial_anchors
+            ):
+                masks = state.cache[start_frame_index]
+                neighbor = state.cache.get(start_frame_index - 1, {})
+                occupied = np.zeros((info.height, info.width), dtype=bool)
+                for mask in masks.values():
+                    occupied |= mask
+                for obj_id, mask in initial_masks.items():
+                    if obj_id in masks and masks[obj_id].any():
+                        continue
+                    if obj_id not in neighbor or not neighbor[obj_id].any():
+                        continue
+                    restored = mask & ~occupied
+                    if not restored.any():
+                        continue
+                    masks[obj_id] = restored
+                    occupied |= restored
+                    for score_cache, original_scores in (
+                        (state.probability_cache, initial_detection),
+                        (state.tracking_probability_cache, initial_tracking),
+                    ):
+                        scores = score_cache[start_frame_index]
+                        if obj_id in original_scores:
+                            scores[obj_id] = original_scores[obj_id]
+                        else:
+                            scores.pop(obj_id, None)
         for state in states:
             with _phase(phase, "encoding"):
                 write_interactive_outputs(state, render_preview=render_preview)

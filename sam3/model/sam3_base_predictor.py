@@ -567,7 +567,13 @@ class Sam3BasePredictor:
         # These entries are immutable or cheaply reproducible. In particular,
         # input_batch owns every decoded video frame and must never be copied per
         # checkpoint. feature_cache only keeps the current backbone frame.
-        excluded = {"input_batch", "constants", "feature_cache"}
+        excluded = {
+            "input_batch",
+            "constants",
+            "feature_cache",
+            "_clean_anchor_frame",
+            "_bidirectional_anchor",
+        }
         memo = {}
         # Restore discards these caches and reconnects each tracker to the new
         # empty feature_cache. Seed memo to exclude nested references too, without
@@ -745,6 +751,8 @@ class Sam3BasePredictor:
         history = state.get("action_history", [])
         while history and str(history[-1].get("type", "")).startswith("propagation"):
             history.pop()
+        state.pop("_propagated_full_frames", None)
+        state.pop("_propagated_partial_frames", None)
         return {
             "is_success": True,
             "frame_index": checkpoint_frame,

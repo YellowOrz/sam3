@@ -150,7 +150,7 @@ def test_cli_invalid_options_and_ambiguous_files(tmp_path):
 
 @pytest.mark.parametrize("text", ["left hand", "", "   ", None])
 def test_api_preloads_geometry_once_and_preserves_tracker_dispatch(text):
-    host = SimpleNamespace(device=torch.device("cpu"))
+    host = SimpleNamespace(device=torch.device("cpu"), rank=0)
     host._prepare_geometry_prompts = MethodType(
         Sam3VideoInference._prepare_geometry_prompts, host
     )
@@ -198,10 +198,11 @@ def test_api_preloads_geometry_once_and_preserves_tracker_dispatch(text):
         )
         assert set(current["feature_cache"]) == {"per_frame_geometric_prompts"}
         current["tracker_inference_states"].append("new memory")
-        return {"ok": True}
+        return {"obj_id_to_mask": {}, "obj_id_to_score": {}}
 
     host._run_single_frame_inference = infer
-    host._postprocess_output = lambda current, out: out
+    host._cache_frame_outputs = MethodType(Sam3VideoInference._cache_frame_outputs, host)
+    host._postprocess_output = lambda current, out: {"ok": True}
     host.add_prompt = lambda **kwargs: Sam3VideoInference.add_prompt(host, **kwargs)
     predictor = SimpleNamespace(
         model=host,
@@ -225,6 +226,7 @@ def test_api_preloads_geometry_once_and_preserves_tracker_dispatch(text):
     assert response["outputs"] == {"ok": True}
     assert len(resets) == 1
     assert state["tracker_inference_states"] == ["new memory"]
+    assert state["_clean_anchor_frame"] == 0
     schedule = state["feature_cache"]["per_frame_geometric_prompts"]
     assert schedule[1] is empty
     assert all(value is None for value in state["per_frame_visual_prompt"])

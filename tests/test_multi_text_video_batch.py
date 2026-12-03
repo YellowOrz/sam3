@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from sam3.model.sam3_image import Sam3Image, Sam3ImageOnVideoMultiGPU
+from sam3.model.sam3_video_predictor import Sam3VideoPredictor
 from sam3.model.sam3_video_inference import (
     Sam3VideoInference,
     Sam3VideoInferenceWithInstanceInteractivity,
@@ -85,6 +86,7 @@ class CPUVideoBatch(Sam3VideoInference):
         self.det_nms_thresh = 0.0
         self.score_threshold_detection = 0.5
         self.hotstart_delay = 3
+        self.masklet_confirmation_enable = False
         self.masklet_confirmation_consecutive_det_thresh = 3
         self.detector = FakeDetector()
         self.tracker = SimpleNamespace(
@@ -109,13 +111,14 @@ class CPUVideoBatch(Sam3VideoInference):
         self.steps.append((frame_idx, state["text_prompt"]))
         self.visual_features.append(state["feature_cache"][frame_idx])
         metadata = state["tracker_metadata"]
+        if not metadata:
+            metadata.update(self._initialize_metadata())
         metadata.setdefault("frames", []).append(frame_idx)
-        metadata.setdefault("obj_id_to_score", {0: 1.0})
-        metadata.setdefault("obj_id_to_tracker_score_frame_wise", defaultdict(dict))
-        metadata.setdefault("rank0_metadata", {"suppressed_obj_ids": defaultdict(set)})
+        metadata["obj_id_to_score"][0] = 1.0
         state["previous_stages_out"][frame_idx] = True
         return {
             "obj_id_to_mask": {0: detection["mask"]} if len(detection["mask"]) else {},
+            "obj_id_to_score": metadata["obj_id_to_score"],
             "removed_obj_ids": set(),
             "suppressed_obj_ids": set(),
             "unconfirmed_obj_ids": [],
@@ -128,13 +131,65 @@ class CPUVideoBatch(Sam3VideoInference):
         }
 
 
-def initialized_batch(frame_count=8, start=0):
-    model = CPUVideoBatch()
+class CPUInteractiveBatch(CPUVideoBatch, Sam3VideoInferenceWithInstanceInteractivity):
+    pass
+
+
+def initialized_batch(frame_count=8, start=0, model_type=CPUVideoBatch):
+    model = model_type()
     state = model._init_state_from_images(
         torch.zeros(frame_count, 3, 8, 8), 8, 8, False, False
     )
     model.add_text_prompts(state, start, ["left hand", "right hand"])
     return model, state
+
+
+@pytest.mark.parametrize("directions", [("both",), ("backward", "forward")])
+def test_batch_switches_direction_at_same_implicit_anchor(directions):
+    model, state = initialized_batch(start=3, model_type=CPUInteractiveBatch)
+    predictor = Sam3VideoPredictor.__new__(Sam3VideoPredictor)
+    predictor.model = model
+    predictor._all_inference_states = {}
+    sid = predictor._register_session(state)["session_id"]
+    forward, backward = list(range(3, 8)), [2, 1, 0]
+    expected = forward + backward if directions == ("both",) else backward + forward
+    outputs = [
+        row
+        for direction in directions
+        for row in predictor.handle_stream_request(
+            {
+                "type": "propagate_in_video_batch",
+                "session_id": sid,
+                "propagation_direction": direction,
+            }
+        )
+    ]
+    assert [out["frame_index"] for out in outputs] == expected
+    assert model.steps == [
+        (frame, text) for frame in [3, *expected] for text in ("left hand", "right hand")
+    ]
+    assert model.detector.query_batches == [[0, 1]] * (1 + len(expected))
+    for child in state["text_prompt_states"]:
+        assert "_bidirectional_anchor" not in child
+        assert child["_propagated_full_frames"] == set(range(8))
+    before = model.steps.copy()
+    assert [i for i, _ in model.propagate_in_video_batch(state, 3)] == forward
+    assert model.steps == before
+
+
+def test_batch_closing_child_generators_keeps_only_emitted_coverage():
+    model, state = initialized_batch(model_type=CPUInteractiveBatch)
+    stream = model.propagate_in_video_batch(state)
+    assert next(stream)[0] == 0
+    stream.close()
+    for child in state["text_prompt_states"]:
+        assert child["_propagated_full_frames"] == {0}
+    before = model.steps.copy()
+    assert [i for i, _ in model.propagate_in_video_batch(state, 0, 0)] == [0]
+    assert model.steps == before
+    assert [i for i, _ in model.propagate_in_video_batch(state)] == list(range(8))
+    for child in state["text_prompt_states"]:
+        assert child["_propagated_full_frames"] == set(range(8))
 
 
 @pytest.mark.parametrize(
