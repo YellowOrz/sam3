@@ -583,6 +583,11 @@ merging. Label masks, metadata, interactions and frame scores are unchanged;
 `outputs.visualization_video` is omitted. The default remains `True` for existing
 callers and desktop exports. A successful return is not human review.
 
+The `frame_range` capability accepts an inclusive `[first, last]` into the
+source video. Geometry and propagation starts use zero-based indices within
+that range. A shared whole-video `frame_pack` supplies the selected JPEGs by
+offset. Output metadata lists the original interval in `source_frame_range`.
+
 `create_mask_editor(predictor, state, frame_path=lambda i: paths[i])` exposes the
 existing tracker-only editor with lossless PNG support. `reset`, `initialize`,
 `track_frame`, point requests and bounded stream requests retain their original

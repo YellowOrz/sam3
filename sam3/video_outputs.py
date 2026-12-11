@@ -138,9 +138,23 @@ def make_chunk_frame_dir(
             shutil.copy2(source, target)
 
 
+def unpack_masks(masks, shape):
+    size = shape[0] * shape[1]
+    return {
+        obj_id: np.unpackbits(mask, count=size).reshape(shape).view(np.bool_)
+        for obj_id, mask in masks.items()
+    }
+
+
 def load_frame_bgr(frame_dir: Path, frame_index: int) -> np.ndarray:
-    frame_path = frame_dir / f"{frame_index:05d}.jpg"
-    frame = cv2.imread(str(frame_path), cv2.IMREAD_COLOR)
+    from sam3.frame_pack import FramePackReader
+
+    if isinstance(frame_dir, FramePackReader):
+        frame = cv2.imdecode(np.frombuffer(frame_dir[frame_index], np.uint8), cv2.IMREAD_COLOR)
+        frame_path = frame_dir.path
+    else:
+        frame_path = frame_dir / f"{frame_index:05d}.jpg"
+        frame = cv2.imread(str(frame_path), cv2.IMREAD_COLOR)
     if frame is None:
         raise RuntimeError(f"cannot read frame: {frame_path}")
     return frame
@@ -524,10 +538,10 @@ def write_interactive_outputs(app: Any, *, render_preview: bool = True) -> None:
         raise RuntimeError(f"cannot create lossless mask video: {temporary_masks}")
     try:
         for frame_index in range(app.frame_count):
-            masks_by_obj = {
-                id_mapping[obj_id]: mask
-                for obj_id, mask in app.cache[frame_index].items()
-            }
+            masks = app.cache[frame_index]
+            if getattr(app, "packed_masks", False):
+                masks = unpack_masks(masks, (app.video_info.height, app.video_info.width))
+            masks_by_obj = {id_mapping[obj_id]: mask for obj_id, mask in masks.items()}
             label_image = build_label_image(
                 masks_by_obj,
                 object_to_label,
@@ -593,6 +607,7 @@ def write_interactive_outputs(app: Any, *, render_preview: bool = True) -> None:
             "clip_overseg": app.clip_overseg,
             "source": source,
             "frames_processed": app.frame_count,
+            **getattr(app, "storage", {}),
             **({"propagation": app.propagation} if hasattr(app, "propagation") else {}),
             "mask_scores": mask_scores,
             "original_object_id_to_object_id": id_mapping,
@@ -673,6 +688,7 @@ def merge_chunk_outputs(
     confirmed: bool = False,
     clip_overseg: bool = False,
     render_preview: bool = True,
+    storage=None,
 ) -> None:
     metadata_by_chunk = [
         json.loads((directory / "metadata.json").read_text(encoding="utf-8"))
@@ -904,6 +920,7 @@ def merge_chunk_outputs(
             "completed_at": utc_now(),
             "prompt": prompt,
             "frames_processed": video_info.frame_count,
+            **(storage or {}),
             "object_identity_scope": "video",
             "mask_scores": {
                 "schema_version": MASK_SCORE_SCHEMA,

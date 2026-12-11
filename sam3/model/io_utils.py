@@ -8,6 +8,8 @@ import queue
 import re
 import time
 import types
+from collections import OrderedDict
+from io import BytesIO
 from threading import Condition, Event, get_ident, Lock, Thread
 from typing import Any, Optional, Union
 
@@ -16,6 +18,7 @@ import torch
 import torch.nn.functional as F
 import torchvision.transforms.functional as TF
 from PIL import Image
+from sam3.frame_pack import FramePackReader
 from sam3.logger import get_logger
 from tqdm import tqdm
 
@@ -37,10 +40,11 @@ def load_resource_as_video_frames(
     async_loading_frames: bool = False,
     video_loader_type: str = "cv2",
     progress=True,
+    frame_slice=None,
 ) -> tuple[Any, int, int]:
     """! @brief 将输入资源规范化为视频帧张量序列。
 
-    @param resource_path 视频文件、按帧图片目录、单张图片或 ``PIL.Image`` 列表。
+    @param resource_path 帧包、视频文件、按帧图片目录、单张图片或 ``PIL.Image`` 列表。
     @param image_size 模型输入的正方形边长。
     @param offload_video_to_cpu 是否将解码后的帧保留在 CPU，按需传至 GPU。
     @param async_loading_frames 是否使用异步帧加载。
@@ -50,6 +54,14 @@ def load_resource_as_video_frames(
     所有后续视频推理都以这里生成的帧序列为准；原始尺寸仅用于把最终掩码
     和边界框还原到输入视频坐标系。
     """
+    if isinstance(resource_path, (str, os.PathLike)) and str(resource_path).lower().endswith(".fpack"):
+        loader = AsyncFramePackLoader(
+            resource_path, image_size, offload_video_to_cpu,
+            img_mean, img_std, frame_slice=frame_slice,
+        )
+        return loader, loader.video_height, loader.video_width
+    if frame_slice is not None:
+        raise ValueError("frame_slice requires a frame pack")
     if isinstance(resource_path, list):
         # pyrefly: ignore [bad-assignment]
         img_mean = torch.tensor(img_mean, dtype=torch.float16)[:, None, None]
@@ -421,16 +433,67 @@ def load_dummy_video(image_size, offload_video_to_cpu, num_frames=60, do_zeros=F
 
 
 def _load_img_as_tensor(
-    img_path: str, image_size: int
+    img_path, image_size: int
 ) -> tuple[torch.Tensor, int, int]:
     """Load and resize an image and convert it into a PyTorch tensor."""
-    img = Image.open(img_path).convert("RGB")
+    with Image.open(img_path) as source:
+        img = source.convert("RGB")
     orig_width, orig_height = img.width, img.height
     # pyrefly: ignore [bad-argument-type]
     img = TF.resize(img, size=(image_size, image_size))
     # pyrefly: ignore [bad-argument-type]
     img = TF.to_tensor(img)
     return img, orig_height, orig_width
+
+
+class AsyncFramePackLoader:
+    """Decode on demand and share a bounded LRU across the prompt trackers."""
+
+    def __init__(
+        self, path, image_size, offload_video_to_cpu=True,
+        img_mean=(0.5, 0.5, 0.5), img_std=(0.5, 0.5, 0.5), *,
+        frame_slice=None, max_cache_frames=16,
+    ):
+        if type(max_cache_frames) is not int or max_cache_frames < 1:
+            raise ValueError("max_cache_frames must be positive")
+        self.image_size = image_size
+        self.max_cache_frames = max_cache_frames
+        self.img_mean = torch.tensor(img_mean, dtype=torch.float16)[:, None, None]
+        self.img_std = torch.tensor(img_std, dtype=torch.float16)[:, None, None]
+        self._cuda_device = None if offload_video_to_cpu else torch.cuda.current_device()
+        self._lock = Lock()
+        self.images = OrderedDict()
+        self.reader = FramePackReader(path, frame_slice)
+        self.video_height = self.reader.metadata["height"]
+        self.video_width = self.reader.metadata["width"]
+
+    def __len__(self):
+        return len(self.reader)
+
+    def __getitem__(self, index):
+        if index < 0:
+            index += len(self)
+        with self._lock:
+            if index in self.images:
+                self.images.move_to_end(index)
+                return self.images[index]
+            if not 0 <= index < len(self):
+                raise IndexError(index)
+            img, _, _ = _load_img_as_tensor(BytesIO(self.reader[index]), self.image_size)
+            img = img.half()
+            img -= self.img_mean
+            img /= self.img_std
+            if self._cuda_device is not None:
+                img = img.cuda(self._cuda_device)
+            self.images[index] = img
+            if len(self.images) > self.max_cache_frames:
+                self.images.popitem(last=False)
+            return img
+
+    def close(self):
+        with self._lock:
+            self.images.clear()
+            self.reader.close()
 
 
 class AsyncImageFrameLoader:

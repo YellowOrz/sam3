@@ -210,6 +210,8 @@ class Sam3BasePredictor:
                 session_id=request.get("session_id", None),
                 offload_video_to_cpu=request.get("offload_video_to_cpu", False),
                 offload_state_to_cpu=request.get("offload_state_to_cpu", False),
+                cache_frame_outputs=request.get("cache_frame_outputs", True),
+                frame_slice=request.get("frame_slice"),
             )
         elif request_type == "add_prompt":
             return self.add_prompt(
@@ -305,6 +307,8 @@ class Sam3BasePredictor:
         session_id=None,
         offload_video_to_cpu=False,
         offload_state_to_cpu=False,
+        cache_frame_outputs=True,
+        frame_slice=None,
     ):
         """! @brief 解码视频并创建独立的推理会话。
 
@@ -337,6 +341,14 @@ class Sam3BasePredictor:
                 f"{type(self.model).__name__} does not support "
                 "offload_state_to_cpu=True"
             )
+        for name, value, default in (
+            ("cache_frame_outputs", cache_frame_outputs, True),
+            ("frame_slice", frame_slice, None),
+        ):
+            if name in init_state_parameters or accepts_extra_kwargs:
+                init_kwargs[name] = value
+            elif value != default:
+                raise ValueError(f"{type(self.model).__name__} does not support {name}")
         if hasattr(self, "async_loading_frames"):
             init_kwargs["async_loading_frames"] = self.async_loading_frames
         if hasattr(self, "video_loader_type"):

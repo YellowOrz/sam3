@@ -10,6 +10,8 @@ import pytest
 from PIL import Image
 
 from sam3 import video_backend as backend, video_outputs
+from sam3.frame_pack import FramePackReader
+from test_frame_pack_and_memory import fixture_pack
 
 
 class Predictor:
@@ -281,15 +283,17 @@ def test_segment_group_restores_anchor_masks_and_only_original_scores(
     )
     left = written[0]
     assert set(left.cache[1]) == {7, 8, 9}
-    assert np.flatnonzero(left.cache[1][7]).tolist() == [1, 2]
-    assert np.flatnonzero(left.cache[1][8]).tolist() == [3]
-    assert np.flatnonzero(left.cache[1][9]).tolist() == [0]
+    left_masks = video_outputs.unpack_masks(left.cache[1], (2, 4))
+    assert np.flatnonzero(left_masks[7]).tolist() == [1, 2]
+    assert np.flatnonzero(left_masks[8]).tolist() == [3]
+    assert np.flatnonzero(left_masks[9]).tolist() == [0]
     assert left.probability_cache[1] == {7: 0.75, 9: 0.5}
     assert left.tracking_probability_cache[1] == {8: 0.64, 9: 0.55}
     if prompt_count > 1:
         right = written[1]
         assert set(right.cache[1]) == {108, 109, 112}
-        assert np.flatnonzero(right.cache[1][108]).tolist() == [2, 3]
+        right_masks = video_outputs.unpack_masks(right.cache[1], (2, 4))
+        assert np.flatnonzero(right_masks[108]).tolist() == [2, 3]
         assert right.probability_cache[1] == {109: 0.5, 112: 0.9}
         assert right.tracking_probability_cache[1] == {108: 0.64, 109: 0.55}
 
@@ -338,20 +342,18 @@ def test_public_backend_resolves_start_from_decoded_count(
     monkeypatch.setattr(torch, "inference_mode", nullcontext)
     monkeypatch.setattr(torch, "autocast", lambda *a, **kw: nullcontext())
     monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: False)
-    monkeypatch.setattr(
-        video_outputs, "probe_video", lambda _: video_outputs.VideoInfo(10, 8, 999, 30)
-    )
-    monkeypatch.setattr(video_outputs, "extract_frames", lambda *a: count)
+    packed = fixture_pack(tmp_path / "input.fpack", count)
     monkeypatch.setattr(
         backend, "_segment_clip", lambda *a, **kw: calls.append(kw["start_frame_index"])
     )
     result = backend.segment_video(
         object(),
-        video=tmp_path / "video",
+        video=tmp_path / "video", frame_pack=packed,
         prompts=["hand", "cup"],
         output_dirs=[tmp_path / "hand", tmp_path / "cup"],
         start_frame_index=index,
         start_fraction=fraction,
+        optimize_video=False,
     )
     assert calls == [expected, expected]
     assert result["start_frame_index"] == expected and result["frames"] == count
@@ -394,26 +396,19 @@ def test_public_mask_only_export_preserves_full_video_and_scores(
     monkeypatch.setattr(torch, "inference_mode", nullcontext)
     monkeypatch.setattr(torch, "autocast", lambda *a, **kw: nullcontext())
     monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: False)
-    info = video_outputs.VideoInfo(10, 8, 5, 30)
-    monkeypatch.setattr(video_outputs, "probe_video", lambda _: info)
-
-    def extract(video, frames):
-        frames.mkdir()
-        for frame in range(info.frame_count):
-            Image.new("RGB", (10, 8)).save(frames / f"{frame:05d}.jpg")
-        return info.frame_count
+    packed = fixture_pack(tmp_path / "input.fpack", 5)
 
     def no_preview(*args, **kwargs):
         pytest.fail("automatic export must not encode previews or reread RGB")
 
-    monkeypatch.setattr(video_outputs, "extract_frames", extract)
     monkeypatch.setattr(video_outputs, "H264Writer", no_preview)
     monkeypatch.setattr(video_outputs, "load_frame_bgr", no_preview)
 
     class DecodedPredictor(Predictor):
         def handle_request(self, request):
             if request["type"] == "start_session":
-                self.count = len(list(Path(request["resource_path"]).glob("*.jpg")))
+                with FramePackReader(request["resource_path"], request.get("frame_slice")) as reader:
+                    self.count = len(reader)
             return super().handle_request(request)
 
         def handle_stream_request(self, request):
@@ -423,7 +418,7 @@ def test_public_mask_only_export_preserves_full_video_and_scores(
     output = tmp_path / "out"
     backend.segment_video(
         DecodedPredictor(),
-        video=tmp_path / "rgb.mkv",
+        video=tmp_path / "rgb.mkv", frame_pack=packed,
         prompts=["hand"],
         output_dirs=[output],
         chunk_frames=chunk_frames,
@@ -465,10 +460,10 @@ def test_invalid_preview_flag_is_rejected_before_decoding(tmp_path, render_previ
 @pytest.mark.parametrize(
     "count,free,location,group,fail",
     [
-        (3, 2**30, "cuda", 3, False),
-        (3, 0, "cpu", 1, False),
-        (100, 2**30, "cpu", 1, False),
-        (3, 2**30, "cuda", 3, True),
+        (3, 16 * 2**30, "cuda", 3, False),
+        (3, 0, "cpu", 3, False),
+        (100, 2**30, "cpu", 3, False),
+        (3, 16 * 2**30, "cuda", 3, True),
     ],
 )
 def test_optimized_backend_bounds_frame_placement_and_keeps_one_loader(
@@ -507,9 +502,9 @@ def test_optimized_backend_bounds_frame_placement_and_keeps_one_loader(
 
     monkeypatch.setattr(torch, "autocast", lambda *a, **kw: nullcontext())
     monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: False)
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (free, 2**30))
-    monkeypatch.setattr(video_outputs, "probe_video", lambda _: video_outputs.VideoInfo(10, 8, count, 30))
-    monkeypatch.setattr(video_outputs, "extract_frames", lambda *a: count)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (free, 16 * 2**30))
+    packed = fixture_pack(tmp_path / "input.fpack", count)
     predictor = GroupPredictor()
     done, written = [], []
     monkeypatch.setattr(video_outputs, "write_interactive_outputs",
@@ -517,7 +512,7 @@ def test_optimized_backend_bounds_frame_placement_and_keeps_one_loader(
     texts = ["left hand", "right hand", "cup", "table"]
     def segment():
         return backend.segment_video(
-            predictor, video=tmp_path / "rgb.mkv", prompts=texts,
+            predictor, video=tmp_path / "rgb.mkv", frame_pack=packed, prompts=texts,
             output_dirs=[tmp_path / text for text in texts], start_frame_index=1,
             geometry_prompts=[{1: {"boxes": [[0, 0, 1, 1]]}}, None, None, None],
             optimize_video=True, render_preview=False,
@@ -530,13 +525,16 @@ def test_optimized_backend_bounds_frame_placement_and_keeps_one_loader(
         assert not written
     else:
         result = segment()
-        assert (result["frame_storage"], result["prompt_group_size"]) == (location, group)
+        assert result["frame_storage"] == "cpu"
+        assert (result["state_storage"], result["prompt_group_size"]) == (location, group)
         assert written == [
             (text, count, {"start_frame_index": 1, "direction": "both"}) for text in texts
         ]
         assert done[-1] == (4 * count, 4 * count)
     starts = [r for r in predictor.requests if r["type"] == "start_session"]
-    assert len(starts) == 1 and starts[0]["offload_video_to_cpu"] is (location == "cpu")
+    assert len(starts) == 1 and starts[0]["offload_video_to_cpu"] is True
+    assert starts[0]["offload_state_to_cpu"] is (location == "cpu")
+    assert starts[0]["cache_frame_outputs"] is False
     assert predictor.requests[-1] == {
         "type": "close_session", "session_id": "test", "cancel_frame_loading": True,
     }
@@ -588,7 +586,7 @@ def test_session_closes_when_start_timing_callback_fails(tmp_path):
             raise RuntimeError("failed timing sink")
 
     with pytest.raises(RuntimeError, match="failed timing sink"):
-        with backend._clip_session(predictor, tmp_path, phase, cancel_frame_loading=True):
+        with backend._clip_session(predictor, tmp_path / "frames.fpack", phase):
             pytest.fail("session must not proceed with a failed timing sink")
     assert predictor.requests[-1] == {
         "type": "close_session", "session_id": "test", "cancel_frame_loading": True,

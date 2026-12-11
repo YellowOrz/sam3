@@ -16,7 +16,12 @@ from sam3.model.act_ckpt_utils import clone_output_wrapper
 from sam3.model.box_ops import box_xywh_to_cxcywh, box_xyxy_to_xywh
 from sam3.model.data_misc import BatchedDatapoint, convert_my_tensors, FindStage
 from sam3.model.geometry_encoders import Prompt
-from sam3.model.io_utils import AsyncImageFrameLoader, IMAGE_EXTS, load_resource_as_video_frames
+from sam3.model.io_utils import (
+    AsyncFramePackLoader,
+    AsyncImageFrameLoader,
+    IMAGE_EXTS,
+    load_resource_as_video_frames,
+)
 from sam3.model.sam3_base_predictor import _clone_state_to_cpu, _restore_state_from_cpu
 from sam3.model.sam3_tracker_utils import fill_holes_in_mask_scores
 from sam3.model.sam3_video_base import MaskletConfirmationStatus, Sam3VideoBase
@@ -100,6 +105,8 @@ class Sam3VideoInference(Sam3VideoBase):
         offload_state_to_cpu=False,
         async_loading_frames=False,
         video_loader_type="cv2",
+        cache_frame_outputs=True,
+        frame_slice=None,
     ):
         """! @brief 从视频资源创建一次推理所需的全部可变状态。
 
@@ -119,6 +126,7 @@ class Sam3VideoInference(Sam3VideoBase):
             async_loading_frames=async_loading_frames,
             video_loader_type=video_loader_type,
             progress=getattr(self, "progress", True),
+            frame_slice=frame_slice,
         )
         try:
             return self._init_state_from_images(
@@ -127,14 +135,16 @@ class Sam3VideoInference(Sam3VideoBase):
                 orig_width,
                 offload_state_to_cpu,
                 is_image_type(resource_path),
+                cache_frame_outputs,
             )
         except BaseException:
-            if isinstance(images, AsyncImageFrameLoader):
+            if isinstance(images, (AsyncImageFrameLoader, AsyncFramePackLoader)):
                 images.close()
             raise
 
     def _init_state_from_images(
-        self, images, orig_height, orig_width, offload_state_to_cpu, is_image_only
+        self, images, orig_height, orig_width, offload_state_to_cpu, is_image_only,
+        cache_frame_outputs=True,
     ):
         inference_state = {}
         inference_state["image_size"] = self.image_size
@@ -151,6 +161,7 @@ class Sam3VideoInference(Sam3VideoBase):
         inference_state["tracker_inference_states"] = []
         inference_state["tracker_metadata"] = {}
         inference_state["feature_cache"] = {}
+        inference_state["cache_frame_outputs"] = cache_frame_outputs
         inference_state["cached_frame_outputs"] = {}
         if self.rank == 0:
             inference_state["cached_frame_scores"] = {}
@@ -623,6 +634,7 @@ class Sam3VideoInference(Sam3VideoBase):
                 inference_state["orig_width"],
                 inference_state["offload_state_to_cpu"],
                 inference_state["is_image_only"],
+                inference_state.get("cache_frame_outputs", True),
             )
             for _ in texts
         ]
@@ -1025,7 +1037,8 @@ class Sam3VideoInference(Sam3VideoBase):
                 if obj_id in filtered_obj_id_to_mask:
                     del filtered_obj_id_to_mask[obj_id]
 
-        inference_state["cached_frame_outputs"][frame_idx] = filtered_obj_id_to_mask
+        if inference_state.get("cache_frame_outputs", True):
+            inference_state["cached_frame_outputs"][frame_idx] = filtered_obj_id_to_mask
         if obj_id_to_score is None:
             obj_id_to_score = inference_state["tracker_metadata"].get(
                 "obj_id_to_score", {}
@@ -1878,6 +1891,8 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
 
         只有本次请求的帧都已产出，才能使用缓存。
         """
+        if not inference_state.get("cache_frame_outputs", True):
+            return "propagation_full", None
         action_history = inference_state["action_history"]
         pending = inference_state.get("_pending_partial_obj_ids")
         if pending is None:
@@ -2402,4 +2417,4 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
 def is_image_type(resource_path: str) -> bool:
     if isinstance(resource_path, list):
         return len(resource_path) == 1
-    return resource_path.lower().endswith(tuple(IMAGE_EXTS))
+    return str(resource_path).lower().endswith(tuple(IMAGE_EXTS))

@@ -83,12 +83,12 @@ class Sam3VideoPredictor(Sam3BasePredictor):
     @torch.inference_mode()
     def handle_request(self, request):
         if request["type"] == "close_session" and request.get("cancel_frame_loading"):
-            from sam3.model.io_utils import AsyncImageFrameLoader
+            from sam3.model.io_utils import AsyncFramePackLoader, AsyncImageFrameLoader
 
             session = self._all_inference_states.get(request["session_id"])
             if session is not None:
                 frames = session["state"]["input_batch"].img_batch
-                if isinstance(frames, AsyncImageFrameLoader):
+                if isinstance(frames, (AsyncFramePackLoader, AsyncImageFrameLoader)):
                     frames.close()
         if request["type"] == "register_text_prompt_sessions":
             session = self._get_session(request["session_id"])
